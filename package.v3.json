@@ -82,12 +82,13 @@
     "name": "CD2上传通知CMS",
     "description": "实时监控 CloudDrive2 上传任务，目标目录上传完成静默防抖后自动通知 CMS 执行自动整理与增量同步。",
     "labels": "云盘,消息通知,STRM",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "icon": "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png",
     "author": "gctts",
     "level": 1,
     "release": true,
     "history": {
+      "v1.0.1": "优化活跃上传期日志去重（不再刷屏）、放宽传输中兜底对账间隔至 15 秒并复用现有 gRPC 长连接；自动兼容去除误粘贴的 Bearer 前缀。",
       "v1.0.0": "支持 CloudDrive2 API 令牌离线本地认证与 gRPC 实时推送流监控（无推送权限时自动降级高频轮询）；支持指定目录过滤、防秒传漏检、默认 10 秒静默防抖与触发前队列复核，上传完成后通知 CMS 执行增量同步与自动整理。"
     },
     "system_version": ">=3.0.0"

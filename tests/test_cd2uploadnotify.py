@@ -34,6 +34,7 @@ STATUS_INQUEUE = _monitor_mod.STATUS_INQUEUE
 STATUS_SKIPPED = _monitor_mod.STATUS_SKIPPED
 STATUS_TRANSFER = _monitor_mod.STATUS_TRANSFER
 UploadDebounceTracker = _monitor_mod.UploadDebounceTracker
+clean_api_token = _monitor_mod.clean_api_token
 classify_upload_status = _monitor_mod.classify_upload_status
 normalize_cloud_path = _monitor_mod.normalize_cloud_path
 parse_watch_dirs = _monitor_mod.parse_watch_dirs
@@ -82,6 +83,14 @@ class TestPathAndStatusHelpers(unittest.TestCase):
         )
         self.assertFalse(path_matches_watch_dirs("/43T/电影/test.mkv", dirs))
         self.assertEqual(normalize_cloud_path(r"\459T\a\\b\ "), "/459T/a/b")
+
+    def test_clean_api_token(self) -> None:
+        self.assertEqual(clean_api_token("  Bearer abc-123  "), "abc-123")
+        self.assertEqual(clean_api_token("bearer xyz"), "xyz")
+        self.assertEqual(clean_api_token("plain-token"), "plain-token")
+        cfg = MonitorConfig(api_token="Bearer my-tok")
+        self.assertEqual(cfg.api_token, "my-tok")
+        self.assertEqual(cfg.effective_active_recheck_seconds, 15)
 
     def test_classify_upload_status(self) -> None:
         self.assertEqual(classify_upload_status(STATUS_FINISH, ""), "finish")
@@ -350,17 +359,24 @@ class TestCloudDriveUploadMonitorIntegration(unittest.TestCase):
             def close(self) -> None:
                 stream_release.set()
 
+        created_clients = {"count": 0}
+
+        def make_client(_):
+            created_clients["count"] += 1
+            return FakeClient()
+
         cfg = MonitorConfig(
             api_token="tok",
             watch_dirs=["/459T/Cloud-Media-SynC/待整理文件夹"],
             debounce_seconds=1,
             poll_interval=1,
+            active_recheck_seconds=1,
         )
         monitor = CloudDriveUploadMonitor(
             config=cfg,
             on_trigger=lambda payload: (triggered.append(payload) or True),
             logger=logging.getLogger("test"),
-            client_factory=lambda _: FakeClient(),
+            client_factory=make_client,
         )
         monitor._empty_pb = lambda: None  # type: ignore[method-assign]
         monitor.start()
@@ -370,12 +386,83 @@ class TestCloudDriveUploadMonitorIntegration(unittest.TestCase):
                 time.sleep(0.1)
             self.assertEqual(len(triggered), 1)
             self.assertGreaterEqual(snapshot_idx["i"], 2)
+            # 复用已建立的长连接，不应为每次队列复核新建客户端
+            self.assertEqual(created_clients["count"], 1)
             self.assertIn(
                 "/459T/Cloud-Media-SynC/待整理文件夹/first.mkv",
                 triggered[0].files,
             )
         finally:
             monitor.stop(timeout=2.0)
+
+    def test_active_recheck_deduplicates_info_logs(self) -> None:
+        info_logs = []
+        debug_logs = []
+
+        class CaptureLogger:
+            def info(self, msg, *args):
+                info_logs.append(msg % args if args else msg)
+
+            def debug(self, msg, *args):
+                debug_logs.append(msg % args if args else msg)
+
+            def warning(self, msg, *args):
+                pass
+
+            def error(self, msg, *args):
+                pass
+
+        active_items = [
+            SimpleNamespace(
+                key="a1",
+                destPath="/459T/Cloud-Media-SynC/待整理文件夹/big1.mkv",
+                statusEnum=STATUS_TRANSFER,
+                status="Transfer",
+                operatorType=OPERATOR_BACKUP_FILE,
+            ),
+            SimpleNamespace(
+                key="a2",
+                destPath="/459T/Cloud-Media-SynC/待整理文件夹/big2.mkv",
+                statusEnum=STATUS_INQUEUE,
+                status="Inqueue",
+                operatorType=OPERATOR_BACKUP_FILE,
+            ),
+        ]
+
+        class SharedClient:
+            def get_upload_file_list(self, get_all=True):
+                return SimpleNamespace(uploadFiles=active_items, totalCount=len(active_items))
+
+            def close(self) -> None:
+                pass
+
+        cfg = MonitorConfig(
+            api_token="tok",
+            watch_dirs=["/459T/Cloud-Media-SynC/待整理文件夹"],
+        )
+        monitor = CloudDriveUploadMonitor(
+            config=cfg,
+            on_trigger=lambda _: True,
+            logger=CaptureLogger(),
+        )
+        monitor._active_client = SharedClient()
+
+        # 连续 3 次对账活跃数都是 2：仅第 1 次打 INFO，后 2 次降级 DEBUG
+        self.assertFalse(monitor._verify_queue_idle(reason="active_recheck"))
+        self.assertFalse(monitor._verify_queue_idle(reason="active_recheck"))
+        self.assertFalse(monitor._verify_queue_idle(reason="active_recheck"))
+        self.assertEqual(len(info_logs), 1)
+        self.assertEqual(len(debug_logs), 2)
+
+        # 活跃数降为 1 时再次打 1 条 INFO
+        active_items.pop()
+        self.assertFalse(monitor._verify_queue_idle(reason="active_recheck"))
+        self.assertEqual(len(info_logs), 2)
+
+        # 队列清空时打 1 条归档完成 INFO
+        active_items.clear()
+        self.assertTrue(monitor._verify_queue_idle(reason="active_recheck"))
+        self.assertEqual(len(info_logs), 3)
 
     def test_fallback_to_polling_when_push_permission_denied(self) -> None:
         triggered = []

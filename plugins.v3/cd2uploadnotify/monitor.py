@@ -210,6 +210,14 @@ def is_cancelled_error(error: Exception) -> bool:
     return False
 
 
+def clean_api_token(raw_token: str) -> str:
+    """清理 API 令牌首尾空白及误粘贴的 Bearer 前缀。"""
+    token = str(raw_token or "").strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    return token
+
+
 @dataclass
 class MonitorConfig:
     """CloudDrive2 监控器运行配置。"""
@@ -224,10 +232,20 @@ class MonitorConfig:
     )
     debounce_seconds: int = 10
     poll_interval: int = 3
+    active_recheck_seconds: int = 0
     only_backup: bool = False
     watch_fs_change: bool = True
     retry_delay_seconds: int = 15
     max_retries: int = 3
+
+    def __post_init__(self) -> None:
+        self.api_token = clean_api_token(self.api_token)
+
+    @property
+    def effective_active_recheck_seconds(self) -> int:
+        if self.active_recheck_seconds > 0:
+            return max(1, int(self.active_recheck_seconds))
+        return max(15, int(self.poll_interval) * 5)
 
     @property
     def address(self) -> str:
@@ -554,6 +572,7 @@ class CloudDriveUploadMonitor:
         self._last_error: str = ""
         self._last_connected_at: str = ""
         self._can_query_transfer_tasks: bool = True
+        self._last_logged_active_count: Optional[int] = None
 
     @staticmethod
     def _default_create_client(config: MonitorConfig) -> Any:
@@ -873,27 +892,75 @@ class CloudDriveUploadMonitor:
                 self._stop_event.wait(backoff)
                 backoff = min(backoff * 2, 60)
 
-    def _verify_queue_idle(self) -> bool:
-        """
-        触发 CMS 前对 CD2 上传队列做一次现场复核。
+    def _query_upload_files(self) -> List[Any]:
+        """查询当前上传队列；优先复用活跃 gRPC 长连接，失败时回退临时连接。"""
+        with self._state_lock:
+            shared_client = self._active_client
 
-        返回 True 表示确认无匹配目录的活跃上传，可以安全触发 CMS；
-        返回 False 表示检测到仍有活跃上传任务，应继续等待。
+        if shared_client is not None:
+            try:
+                res = shared_client.get_upload_file_list(get_all=True)
+                return list(getattr(res, "uploadFiles", None) or [])
+            except Exception as err:
+                if is_permission_denied_error(err):
+                    raise
+                self._logger.debug(
+                    f"[CD2上传监控] 复用长连接查询队列失败，改用临时连接重试：{type(err).__name__}"
+                )
+
+        temp_client = None
+        try:
+            temp_client = self._client_factory(self._config)
+            res = temp_client.get_upload_file_list(get_all=True)
+            return list(getattr(res, "uploadFiles", None) or [])
+        finally:
+            if temp_client is not None:
+                try:
+                    temp_client.close()
+                except Exception:
+                    pass
+
+    def _verify_queue_idle(self, *, reason: str = "pre_trigger") -> bool:
+        """
+        对 CD2 上传队列做一次对账复核。
+
+        - reason == "pre_trigger": 临触发 CMS 前的精确复核，拦截时打印 INFO；
+        - reason == "active_recheck": 大文件传输期防卡死兜底对账，活跃数未变化时降级 DEBUG 避免刷屏。
+
+        返回 True 表示确认无匹配目录的活跃上传；返回 False 表示仍有活跃上传任务。
         """
         if not self._can_query_transfer_tasks:
             return True
 
-        client = None
         try:
-            client = self._client_factory(self._config)
-            res = client.get_upload_file_list(get_all=True)
-            files = getattr(res, "uploadFiles", None) or []
+            files = self._query_upload_files()
             diff = self._tracker.reconcile_upload_snapshot(files)
-            if diff["active"] > 0:
-                self._logger.info(
-                    f"[CD2上传监控] 触发前复核发现仍有 {diff['active']} 个活跃上传任务，延后通知 CMS"
-                )
+            active = diff["active"]
+            promoted = diff["promoted"]
+
+            if active > 0:
+                if reason == "pre_trigger":
+                    self._logger.info(
+                        f"[CD2上传监控] 触发前复核发现仍有 {active} 个活跃上传任务，延后通知 CMS"
+                    )
+                    self._last_logged_active_count = active
+                else:
+                    if self._last_logged_active_count != active:
+                        self._logger.info(
+                            f"[CD2上传监控] 活跃上传对账：当前仍有 {active} 个任务传输中，继续等待"
+                        )
+                        self._last_logged_active_count = active
+                    else:
+                        self._logger.debug(
+                            f"[CD2上传监控] 活跃上传对账：仍有 {active} 个任务传输中"
+                        )
                 return False
+
+            self._last_logged_active_count = None
+            if reason == "active_recheck" and promoted > 0:
+                self._logger.info(
+                    f"[CD2上传监控] 活跃上传对账：队列已清空，归档 {promoted} 个已完成任务进入防抖倒计时"
+                )
             return True
         except Exception as err:
             if is_permission_denied_error(err):
@@ -904,25 +971,19 @@ class CloudDriveUploadMonitor:
                 )
             else:
                 self._logger.warning(
-                    f"[CD2上传监控] 触发前复核上传队列失败（将按本地状态放行）：{type(err).__name__}"
+                    f"[CD2上传监控] 复核上传队列失败（将按本地状态放行）：{type(err).__name__}"
                 )
             return True
-        finally:
-            if client is not None:
-                try:
-                    client.close()
-                except Exception:
-                    pass
 
     def _dispatch_loop(self) -> None:
         """每秒巡检防抖状态机，条件满足时复核队列并通知 CMS。"""
-        recheck_secs = max(1, int(self._config.poll_interval))
+        recheck_secs = self._config.effective_active_recheck_seconds
         while not self._stop_event.is_set():
             try:
                 if self._tracker.needs_active_recheck(recheck_secs):
-                    self._verify_queue_idle()
+                    self._verify_queue_idle(reason="active_recheck")
                 if self._tracker.ready_to_dispatch():
-                    if not self._verify_queue_idle():
+                    if not self._verify_queue_idle(reason="pre_trigger"):
                         self._stop_event.wait(1.0)
                         continue
                     payload = self._tracker.begin_dispatch()
