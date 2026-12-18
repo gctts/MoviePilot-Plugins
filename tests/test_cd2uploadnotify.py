@@ -1,0 +1,441 @@
+"""CD2UploadNotify 核心逻辑单元测试。"""
+
+from __future__ import annotations
+
+import importlib.util
+import logging
+import sys
+import time
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+PLUGIN_DIR = Path(__file__).resolve().parents[1] / "plugins.v3" / "cd2uploadnotify"
+_spec = importlib.util.spec_from_file_location(
+    "cd2uploadnotify_monitor", PLUGIN_DIR / "monitor.py"
+)
+assert _spec and _spec.loader
+_monitor_mod = importlib.util.module_from_spec(_spec)
+sys.modules["cd2uploadnotify_monitor"] = _monitor_mod
+_spec.loader.exec_module(_monitor_mod)
+
+CloudDriveUploadMonitor = _monitor_mod.CloudDriveUploadMonitor
+FS_CHANGE_CREATE = _monitor_mod.FS_CHANGE_CREATE
+FS_CHANGE_RENAME = _monitor_mod.FS_CHANGE_RENAME
+MonitorConfig = _monitor_mod.MonitorConfig
+OPERATOR_BACKUP_FILE = _monitor_mod.OPERATOR_BACKUP_FILE
+PUSH_TYPE_FILE_SYSTEM_CHANGE = _monitor_mod.PUSH_TYPE_FILE_SYSTEM_CHANGE
+PUSH_TYPE_UPLOADER_COUNT = _monitor_mod.PUSH_TYPE_UPLOADER_COUNT
+STATUS_CANCELLED = _monitor_mod.STATUS_CANCELLED
+STATUS_ERROR = _monitor_mod.STATUS_ERROR
+STATUS_FINISH = _monitor_mod.STATUS_FINISH
+STATUS_INQUEUE = _monitor_mod.STATUS_INQUEUE
+STATUS_SKIPPED = _monitor_mod.STATUS_SKIPPED
+STATUS_TRANSFER = _monitor_mod.STATUS_TRANSFER
+UploadDebounceTracker = _monitor_mod.UploadDebounceTracker
+classify_upload_status = _monitor_mod.classify_upload_status
+normalize_cloud_path = _monitor_mod.normalize_cloud_path
+parse_watch_dirs = _monitor_mod.parse_watch_dirs
+path_matches_watch_dirs = _monitor_mod.path_matches_watch_dirs
+
+
+class FakeClock:
+    """可控虚拟时钟，用于精确验证 10 秒静默防抖与重试时间。"""
+
+    def __init__(self, start: float = 100.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class FakePermissionDenied(Exception):
+    """模拟 gRPC PERMISSION_DENIED 异常。"""
+
+    def code(self):
+        return "StatusCode.PERMISSION_DENIED"
+
+
+class TestPathAndStatusHelpers(unittest.TestCase):
+    def test_normalize_and_match_watch_dirs(self) -> None:
+        dirs = parse_watch_dirs(
+            "/459T/Cloud-Media-SynC/待整理文件夹/\n  /459T/其它目录  \n"
+        )
+        self.assertEqual(
+            dirs,
+            ["/459T/Cloud-Media-SynC/待整理文件夹", "/459T/其它目录"],
+        )
+        self.assertTrue(
+            path_matches_watch_dirs(
+                "/459T/Cloud-Media-SynC/待整理文件夹/电影/test.mkv", dirs
+            )
+        )
+        # 防止同前缀不同目录名误匹配
+        self.assertFalse(
+            path_matches_watch_dirs(
+                "/459T/Cloud-Media-SynC/待整理文件夹2/test.mkv", dirs
+            )
+        )
+        self.assertFalse(path_matches_watch_dirs("/43T/电影/test.mkv", dirs))
+        self.assertEqual(normalize_cloud_path(r"\459T\a\\b\ "), "/459T/a/b")
+
+    def test_classify_upload_status(self) -> None:
+        self.assertEqual(classify_upload_status(STATUS_FINISH, ""), "finish")
+        self.assertEqual(classify_upload_status(0, "Finish"), "finish")
+        self.assertEqual(classify_upload_status(STATUS_TRANSFER, ""), "active")
+        self.assertEqual(classify_upload_status(STATUS_INQUEUE, "Inqueue"), "active")
+        self.assertEqual(classify_upload_status(STATUS_ERROR, ""), "failed")
+        self.assertEqual(classify_upload_status(STATUS_SKIPPED, ""), "failed")
+        self.assertEqual(classify_upload_status(STATUS_CANCELLED, ""), "failed")
+
+
+class TestUploadDebounceTracker(unittest.TestCase):
+    WATCH = ["/459T/Cloud-Media-SynC/待整理文件夹"]
+
+    def test_batch_upload_waits_all_finish_and_10s_debounce(self) -> None:
+        clock = FakeClock()
+        tracker = UploadDebounceTracker(
+            watch_dirs=self.WATCH, debounce_seconds=10, clock=clock
+        )
+
+        # 两个文件依次进入上传队列
+        tracker.handle_upload_info(
+            "k1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/ep01.mkv",
+            STATUS_TRANSFER,
+            operator_type=OPERATOR_BACKUP_FILE,
+        )
+        tracker.handle_upload_info(
+            "k2",
+            "/459T/Cloud-Media-SynC/待整理文件夹/ep02.mkv",
+            STATUS_INQUEUE,
+            operator_type=0,  # 非备份来源也应匹配（默认 only_backup=False）
+        )
+
+        # k1 先传完，但 k2 还在队列，即使过了 30 秒也不触发
+        tracker.handle_upload_info(
+            "k1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/ep01.mkv",
+            STATUS_FINISH,
+            operator_type=OPERATOR_BACKUP_FILE,
+        )
+        clock.advance(30)
+        self.assertFalse(tracker.ready_to_dispatch())
+
+        # k2 传完后开始 10 秒倒计时
+        tracker.handle_upload_info(
+            "k2",
+            "/459T/Cloud-Media-SynC/待整理文件夹/ep02.mkv",
+            STATUS_FINISH,
+            operator_type=0,
+        )
+        clock.advance(9.9)
+        self.assertFalse(tracker.ready_to_dispatch())
+
+        clock.advance(0.2)
+        self.assertTrue(tracker.ready_to_dispatch())
+
+        payload = tracker.begin_dispatch()
+        assert payload is not None
+        self.assertEqual(len(payload.files), 2)
+
+        # 通知进行期间又来了一个新文件，不应被本次 finish_dispatch 清空
+        tracker.handle_upload_info(
+            "k3",
+            "/459T/Cloud-Media-SynC/待整理文件夹/ep03.mkv",
+            STATUS_FINISH,
+            operator_type=0,
+        )
+        tracker.finish_dispatch(payload, success=True)
+
+        self.assertEqual(tracker.snapshot_status()["pending_count"], 1)
+        clock.advance(10.1)
+        self.assertTrue(tracker.ready_to_dispatch())
+
+    def test_upload_count_zero_promotes_vanished_active_tasks(self) -> None:
+        clock = FakeClock()
+        tracker = UploadDebounceTracker(
+            watch_dirs=self.WATCH, debounce_seconds=10, clock=clock
+        )
+
+        tracker.handle_upload_info(
+            "fast1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/instant.mkv",
+            STATUS_TRANSFER,
+        )
+        promoted = tracker.handle_upload_count_zero()
+        self.assertEqual(promoted, 1)
+
+        clock.advance(10.0)
+        self.assertTrue(tracker.ready_to_dispatch())
+
+    def test_fs_change_captures_instant_create_and_rename(self) -> None:
+        clock = FakeClock()
+        tracker = UploadDebounceTracker(
+            watch_dirs=self.WATCH,
+            debounce_seconds=10,
+            watch_fs_change=True,
+            clock=clock,
+        )
+
+        # 目录创建忽略
+        self.assertFalse(
+            tracker.handle_fs_change(
+                FS_CHANGE_CREATE,
+                True,
+                "/459T/Cloud-Media-SynC/待整理文件夹/新剧",
+            )
+        )
+        # 文件移入命中
+        self.assertTrue(
+            tracker.handle_fs_change(
+                FS_CHANGE_RENAME,
+                False,
+                "/459T/临时/a.mkv",
+                "/459T/Cloud-Media-SynC/待整理文件夹/a.mkv",
+            )
+        )
+        clock.advance(10.0)
+        self.assertTrue(tracker.ready_to_dispatch())
+
+    def test_only_backup_filter_and_failed_status_do_not_trigger(self) -> None:
+        clock = FakeClock()
+        tracker = UploadDebounceTracker(
+            watch_dirs=self.WATCH,
+            debounce_seconds=10,
+            only_backup=True,
+            clock=clock,
+        )
+
+        # 非备份来源被忽略
+        self.assertIsNone(
+            tracker.handle_upload_info(
+                "mount1",
+                "/459T/Cloud-Media-SynC/待整理文件夹/m.mkv",
+                STATUS_FINISH,
+                operator_type=0,
+            )
+        )
+        # 备份来源但失败/跳过不触发
+        tracker.handle_upload_info(
+            "bk1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/skip.mkv",
+            STATUS_TRANSFER,
+            operator_type=OPERATOR_BACKUP_FILE,
+        )
+        tracker.handle_upload_info(
+            "bk1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/skip.mkv",
+            STATUS_SKIPPED,
+            operator_type=OPERATOR_BACKUP_FILE,
+        )
+        clock.advance(20)
+        self.assertFalse(tracker.ready_to_dispatch())
+
+    def test_retry_after_cms_failure(self) -> None:
+        clock = FakeClock()
+        tracker = UploadDebounceTracker(
+            watch_dirs=self.WATCH,
+            debounce_seconds=10,
+            retry_delay_seconds=15,
+            max_retries=2,
+            clock=clock,
+        )
+        tracker.handle_upload_info(
+            "k1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/movie.mkv",
+            STATUS_FINISH,
+        )
+        clock.advance(10)
+        payload = tracker.begin_dispatch()
+        assert payload is not None
+        tracker.finish_dispatch(payload, success=False)
+
+        # 失败后 14 秒内不应重试
+        clock.advance(14)
+        self.assertFalse(tracker.ready_to_dispatch())
+        # 15 秒后允许重试
+        clock.advance(2)
+        self.assertTrue(tracker.ready_to_dispatch())
+
+    def test_reconcile_snapshot_detects_active_and_disappeared_tasks(self) -> None:
+        clock = FakeClock()
+        tracker = UploadDebounceTracker(
+            watch_dirs=self.WATCH, debounce_seconds=10, clock=clock
+        )
+
+        # 第一次轮询：文件传输中
+        diff1 = tracker.reconcile_upload_snapshot(
+            [
+                SimpleNamespace(
+                    key="p1",
+                    destPath="/459T/Cloud-Media-SynC/待整理文件夹/s01e01.mkv",
+                    statusEnum=STATUS_TRANSFER,
+                    status="Transfer",
+                    operatorType=OPERATOR_BACKUP_FILE,
+                )
+            ]
+        )
+        self.assertEqual(diff1["active"], 1)
+        self.assertFalse(tracker.ready_to_dispatch())
+
+        # 第二次轮询：列表已空，说明已上传完成离队
+        diff2 = tracker.reconcile_upload_snapshot([])
+        self.assertEqual(diff2["active"], 0)
+        self.assertEqual(diff2["promoted"], 1)
+
+        clock.advance(10)
+        self.assertTrue(tracker.ready_to_dispatch())
+
+
+class TestCloudDriveUploadMonitorIntegration(unittest.TestCase):
+    def test_push_stream_with_queue_recheck_and_trigger(self) -> None:
+        triggered = []
+        queue_snapshots = [
+            # 第一次复核假装仍有活跃任务 → 延后
+            [
+                SimpleNamespace(
+                    key="k_late",
+                    destPath="/459T/Cloud-Media-SynC/待整理文件夹/late.mkv",
+                    statusEnum=STATUS_TRANSFER,
+                    status="Transfer",
+                    operatorType=OPERATOR_BACKUP_FILE,
+                )
+            ],
+            # 第二次复核队列已清空 → 放行触发
+            [],
+        ]
+        snapshot_idx = {"i": 0}
+
+        stop_stream = SimpleNamespace(flag=False)
+        from threading import Event
+        stream_release = Event()
+
+        class FakeStub:
+            def PushMessage(self, empty, metadata=None):
+                yield SimpleNamespace(
+                    messageType=PUSH_TYPE_UPLOADER_COUNT,
+                    transferTaskStatus=SimpleNamespace(
+                        uploadCount=0,
+                        uploadFileStatusChanges=[
+                            SimpleNamespace(
+                                key="k_init",
+                                destPath="/459T/Cloud-Media-SynC/待整理文件夹/first.mkv",
+                                statusEnum=STATUS_FINISH,
+                                status="Finish",
+                                operatorType=OPERATOR_BACKUP_FILE,
+                            )
+                        ],
+                    ),
+                )
+                stream_release.wait(5)
+
+        class FakeClient:
+            def __init__(self) -> None:
+                self.stub = FakeStub()
+                self.jwt_token = "tok"
+
+            def _create_authorized_metadata(self):
+                return [("authorization", "Bearer tok")]
+
+            def get_upload_file_list(self, get_all=True):
+                idx = min(snapshot_idx["i"], len(queue_snapshots) - 1)
+                snapshot_idx["i"] += 1
+                return SimpleNamespace(uploadFiles=queue_snapshots[idx], totalCount=len(queue_snapshots[idx]))
+
+            def close(self) -> None:
+                stream_release.set()
+
+        cfg = MonitorConfig(
+            api_token="tok",
+            watch_dirs=["/459T/Cloud-Media-SynC/待整理文件夹"],
+            debounce_seconds=1,
+            poll_interval=1,
+        )
+        monitor = CloudDriveUploadMonitor(
+            config=cfg,
+            on_trigger=lambda payload: (triggered.append(payload) or True),
+            logger=logging.getLogger("test"),
+            client_factory=lambda _: FakeClient(),
+        )
+        monitor._empty_pb = lambda: None  # type: ignore[method-assign]
+        monitor.start()
+        try:
+            deadline = time.time() + 6.0
+            while not triggered and time.time() < deadline:
+                time.sleep(0.1)
+            self.assertEqual(len(triggered), 1)
+            self.assertGreaterEqual(snapshot_idx["i"], 2)
+            self.assertIn(
+                "/459T/Cloud-Media-SynC/待整理文件夹/first.mkv",
+                triggered[0].files,
+            )
+        finally:
+            monitor.stop(timeout=2.0)
+
+    def test_fallback_to_polling_when_push_permission_denied(self) -> None:
+        triggered = []
+        poll_calls = {"n": 0}
+
+        class DeniedPushStub:
+            def PushMessage(self, empty, metadata=None):
+                raise FakePermissionDenied("push message permission required")
+
+        class PollingClient:
+            def __init__(self) -> None:
+                self.stub = DeniedPushStub()
+                self.jwt_token = "tok"
+
+            def _create_authorized_metadata(self):
+                return [("authorization", "Bearer tok")]
+
+            def get_upload_file_list(self, get_all=True):
+                poll_calls["n"] += 1
+                if poll_calls["n"] == 1:
+                    return SimpleNamespace(
+                        uploadFiles=[
+                            SimpleNamespace(
+                                key="poll1",
+                                destPath="/459T/Cloud-Media-SynC/待整理文件夹/p.mkv",
+                                statusEnum=STATUS_TRANSFER,
+                                status="Transfer",
+                                operatorType=0,
+                            )
+                        ],
+                        totalCount=1,
+                    )
+                return SimpleNamespace(uploadFiles=[], totalCount=0)
+
+            def close(self) -> None:
+                pass
+
+        cfg = MonitorConfig(
+            api_token="tok",
+            watch_dirs=["/459T/Cloud-Media-SynC/待整理文件夹"],
+            debounce_seconds=1,
+            poll_interval=1,
+        )
+        monitor = CloudDriveUploadMonitor(
+            config=cfg,
+            on_trigger=lambda payload: (triggered.append(payload) or True),
+            logger=logging.getLogger("test"),
+            client_factory=lambda _: PollingClient(),
+        )
+        monitor._empty_pb = lambda: None  # type: ignore[method-assign]
+        monitor.start()
+        try:
+            deadline = time.time() + 6.0
+            while not triggered and time.time() < deadline:
+                time.sleep(0.1)
+            self.assertEqual(len(triggered), 1)
+            self.assertIn("轮询", monitor.get_status()["mode"])
+        finally:
+            monitor.stop(timeout=2.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
