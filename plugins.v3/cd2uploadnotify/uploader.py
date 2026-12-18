@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import re
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from queue import Empty, Queue
 from threading import Event, RLock, Thread
 from time import monotonic
@@ -241,6 +243,316 @@ def extract_local_transfer_paths(event_data: Any) -> List[str]:
             paths.append(item_path)
 
     return paths
+
+
+# 共享顶层分类目录名黑名单，避免将直接平铺下载到分类总目录的单集/电影误判为多集种子目录
+_GENERIC_CATEGORY_DIRS = {
+    "download",
+    "downloads",
+    "media",
+    "emby",
+    "movie",
+    "movies",
+    "tv",
+    "tvs",
+    "series",
+    "anime",
+    "电影",
+    "电视剧",
+    "国产剧",
+    "欧美剧",
+    "日剧",
+    "韩剧",
+    "港台剧",
+    "动漫",
+    "日番",
+    "国漫",
+    "综艺",
+    "纪录片",
+    "短剧",
+    "儿童",
+    "华语电影",
+    "外语电影",
+    "动画电影",
+    "未分类",
+    "待整理",
+    "待整理文件夹",
+}
+
+_MULTI_EPISODE_TITLE_PATTERNS = (
+    re.compile(r"\b(?:e|ep)\s*\d{1,3}\s*[-~～]\s*(?:e|ep)?\s*\d{1,3}\b", re.I),
+    re.compile(r"第\s*\d{1,3}\s*[-~～至到]\s*\d{1,3}\s*[集话話]"),
+    re.compile(r"全\s*\d{1,3}\s*[集话話]"),
+    re.compile(r"(?:全集|合集|complete\s+season|complete\s+series)", re.I),
+)
+_SINGLE_EPISODE_TITLE_PATTERN = re.compile(
+    r"(?:\bS\d{1,2}\s*E\d{1,3}\b|\bEP?\d{1,3}\b|第\s*\d{1,3}\s*[集话話])", re.I
+)
+_SEASON_TITLE_PATTERN = re.compile(r"(?:\bS\d{1,2}\b|Season\s*\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*季)", re.I)
+
+
+def _normalize_media_type(raw_type: Any) -> str:
+    """将 MediaType 枚举或字符串统一为 movie / tv / unknown。"""
+    if raw_type is None:
+        return "unknown"
+    val = getattr(raw_type, "value", raw_type)
+    text = str(val or "").strip().lower()
+    if text in ("电影", "movie", "mediatype.movie"):
+        return "movie"
+    if text in ("电视剧", "tv", "mediatype.tv", "series"):
+        return "tv"
+    return "unknown"
+
+
+def is_multi_episode_from_meta(
+    media_type: Any,
+    meta: Any = None,
+    torrent_title: str = "",
+) -> Tuple[bool, str]:
+    """
+    根据媒体类型、Meta 信息和种子标题判断是否属于多集或整部剧。
+
+    - 电影明确返回 (False, "")，走快速静默（默认 10 秒）。
+    - 单集剧集返回 (False, "")，走快速静默（默认 10 秒）。
+    - 多集/整季包返回 (True, 原因)，走长静默（默认 120 秒）。
+    """
+    mtype = _normalize_media_type(media_type)
+    if mtype == "unknown" and meta is not None:
+        mtype = _normalize_media_type(_field(meta, "type"))
+
+    if mtype == "movie":
+        return False, ""
+
+    title = str(torrent_title or "").strip()
+
+    if meta is not None:
+        ep_list = _field(meta, "episode_list") or []
+        if isinstance(ep_list, (list, tuple, set)) and len(ep_list) >= 2:
+            return True, f"多集列表({len(ep_list)}集)"
+
+        begin_ep = _field(meta, "begin_episode")
+        end_ep = _field(meta, "end_episode")
+        if begin_ep is not None and end_ep is not None:
+            try:
+                if int(end_ep) > int(begin_ep):
+                    return True, f"多集区间(E{int(begin_ep)}-E{int(end_ep)})"
+            except (TypeError, ValueError):
+                pass
+
+        total_ep = _field(meta, "total_episode")
+        if total_ep is not None:
+            try:
+                total_num = int(total_ep)
+                if total_num >= 2 and (
+                    begin_ep is None or (end_ep is not None and int(end_ep) > int(begin_ep))
+                ):
+                    return True, f"多集任务({total_num}集)"
+            except (TypeError, ValueError):
+                pass
+
+        # 电视剧且无单集号（通常是整季包，如 S01）
+        if mtype == "tv" and begin_ep is None and end_ep is None:
+            begin_season = _field(meta, "begin_season")
+            if begin_season is not None:
+                return True, f"整季包(S{int(begin_season):02d})"
+
+    if title:
+        for pat in _MULTI_EPISODE_TITLE_PATTERNS:
+            if pat.search(title):
+                return True, "种子标题为多集/合集"
+        if (
+            mtype == "tv"
+            and _SEASON_TITLE_PATTERN.search(title)
+            and not _SINGLE_EPISODE_TITLE_PATTERN.search(title)
+        ):
+            return True, "种子标题为整季包"
+
+    return False, ""
+
+
+class DownloadBatchHintCache:
+    """按 download_hash 缓存 MP DownloadAdded 事件的单集/多集判定结果。"""
+
+    _TTL_SECONDS = 24 * 3600.0
+    _MAX_ENTRIES = 500
+
+    def __init__(self, clock: Callable[[], float] = monotonic) -> None:
+        self._lock = RLock()
+        self._clock = clock
+        self._entries: Dict[str, Tuple[bool, str, float]] = {}
+
+    def _prune(self, now: float) -> None:
+        expired = [k for k, (_, _, ts) in self._entries.items() if (now - ts) > self._TTL_SECONDS]
+        for k in expired:
+            self._entries.pop(k, None)
+        while len(self._entries) > self._MAX_ENTRIES:
+            oldest_key = min(self._entries.items(), key=lambda item: item[1][2])[0]
+            self._entries.pop(oldest_key, None)
+
+    def record_download_added(
+        self, event_data: Any
+    ) -> Optional[Tuple[str, bool, str]]:
+        """解析并缓存 EventType.DownloadAdded 事件中的种子类型。"""
+        dl_hash = str(_field(event_data, "hash") or "").strip().lower()
+        if not dl_hash:
+            return None
+        context = _field(event_data, "context")
+        media_info = _field(context, "media_info") if context is not None else None
+        meta_info = _field(context, "meta_info") if context is not None else None
+        torrent_info = _field(context, "torrent_info") if context is not None else None
+
+        media_type = _field(media_info, "type")
+        torrent_title = str(
+            _field(torrent_info, "title")
+            or _field(meta_info, "org_string")
+            or _field(meta_info, "title")
+            or ""
+        )
+        is_multi, reason = is_multi_episode_from_meta(
+            media_type=media_type,
+            meta=meta_info,
+            torrent_title=torrent_title,
+        )
+        now = self._clock()
+        with self._lock:
+            self._prune(now)
+            self._entries[dl_hash] = (is_multi, reason, now)
+        return dl_hash, is_multi, reason
+
+    def lookup(self, download_hash: Any) -> Optional[Tuple[bool, str]]:
+        dl_hash = str(download_hash or "").strip().lower()
+        if not dl_hash:
+            return None
+        now = self._clock()
+        with self._lock:
+            item = self._entries.get(dl_hash)
+            if item is None:
+                return None
+            is_multi, reason, ts = item
+            if (now - ts) > self._TTL_SECONDS:
+                self._entries.pop(dl_hash, None)
+                return None
+            return is_multi, reason
+
+
+def detect_multi_episode_source_dir(
+    src_file_path: str,
+    extensions: Set[str],
+    min_video_bytes: int = 50 * 1024 * 1024,
+) -> Tuple[bool, str]:
+    """
+    兜底检查独立种子下载目录内是否包含 >= 2 个视频文件。
+
+    仅针对非共享顶层分类目录执行快速非递归扫描，排除 sample 样片，毫秒级短路返回。
+    """
+    if not src_file_path:
+        return False, ""
+    try:
+        parent = Path(src_file_path).parent
+        parent_name = parent.name.strip()
+        if not parent_name or parent_name.lower() in _GENERIC_CATEGORY_DIRS:
+            return False, ""
+        if not parent.is_dir():
+            return False, ""
+
+        video_count = 0
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if not entry.is_file():
+                    continue
+                name_low = entry.name.lower()
+                if "sample" in name_low or "trailer" in name_low:
+                    continue
+                ext = Path(entry.name).suffix.lower().lstrip(".")
+                if extensions and ext not in extensions:
+                    continue
+                try:
+                    if min_video_bytes > 0 and entry.stat().st_size < min_video_bytes:
+                        continue
+                except OSError:
+                    continue
+                video_count += 1
+                if video_count >= 2:
+                    return True, f"同下载目录含多集视频({parent_name})"
+    except OSError:
+        return False, ""
+    return False, ""
+
+
+def classify_transfer_batch(
+    event_data: Any,
+    local_paths: Sequence[str],
+    hint_cache: Optional[DownloadBatchHintCache] = None,
+    extensions: Optional[Set[str]] = None,
+    min_video_bytes: int = 50 * 1024 * 1024,
+) -> Tuple[bool, str]:
+    """
+    综合判断一次 TransferComplete 是否属于「多集/整部剧」批次。
+
+    判定优先级：
+    1. 命中 MP DownloadAdded 缓存的种子属性（按 download_hash）；
+    2. 单次整理结果包含 >= 2 个视频文件，或 meta 信息为多集/整季；
+    3. 电视剧且源下载目录是独立种子目录、内含 >= 2 个视频文件。
+    """
+    mediainfo = _field(event_data, "mediainfo")
+    meta = _field(event_data, "meta")
+    transfer = _field(event_data, "transferinfo")
+    fileitem = _field(event_data, "fileitem") or _field(transfer, "fileitem")
+    dl_hash = _field(event_data, "download_hash")
+
+    media_type = _normalize_media_type(_field(mediainfo, "type"))
+    if media_type == "unknown" and meta is not None:
+        media_type = _normalize_media_type(_field(meta, "type"))
+
+    # 1. 优先命中 DownloadAdded 记录
+    if hint_cache is not None and dl_hash:
+        cached = hint_cache.lookup(dl_hash)
+        if cached is not None:
+            is_multi, reason = cached
+            if is_multi:
+                return True, f"MP下载任务为多集({reason})"
+            if media_type == "movie":
+                return False, ""
+
+    # 2. 单次整理事件本身包含多个视频文件
+    exts = extensions if extensions is not None else parse_extensions(DEFAULT_UPLOAD_EXTENSIONS)
+    media_paths = [
+        p
+        for p in local_paths
+        if not exts or PurePosixPath(p).suffix.lower().lstrip(".") in exts
+    ]
+    if len(media_paths) >= 2:
+        return True, f"单次整理包含 {len(media_paths)} 个媒体文件"
+
+    file_count = _field(transfer, "file_count")
+    try:
+        if file_count is not None and int(file_count) >= 2:
+            return True, f"单次整理 file_count={int(file_count)}"
+    except (TypeError, ValueError):
+        pass
+
+    # 3. 检查 meta / 源文件名
+    src_path = str(_field(fileitem, "path") or "")
+    is_multi_meta, meta_reason = is_multi_episode_from_meta(
+        media_type=media_type,
+        meta=meta,
+        torrent_title=str(_field(meta, "org_string") or ""),
+    )
+    if is_multi_meta:
+        return True, meta_reason
+
+    # 4. 电影明确走快速模式，不扫描下载目录；电视剧兜底扫描独立种子目录
+    if media_type == "movie":
+        return False, ""
+
+    if media_type == "tv" and src_path:
+        is_multi_dir, dir_reason = detect_multi_episode_source_dir(
+            src_path, extensions=exts, min_video_bytes=min_video_bytes
+        )
+        if is_multi_dir:
+            return True, dir_reason
+
+    return False, ""
 
 
 class CloudDriveCopyUploader:

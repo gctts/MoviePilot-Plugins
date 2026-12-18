@@ -23,6 +23,8 @@ from .uploader import (
     CloudDriveCopyUploader,
     DEFAULT_UPLOAD_EXTENSIONS,
     DEFAULT_UPLOAD_MAPPINGS,
+    DownloadBatchHintCache,
+    classify_transfer_batch,
     extract_local_transfer_paths,
     parse_extensions,
     parse_mapping_rules,
@@ -48,7 +50,7 @@ class CD2UploadNotify(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png"
     # 插件版本
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     # 插件作者
     plugin_author = "gctts"
     # 作者主页
@@ -68,6 +70,8 @@ class CD2UploadNotify(_PluginBase):
         self._enabled: bool = False
         self._monitor: Optional[CloudDriveUploadMonitor] = None
         self._uploader: Optional[CloudDriveCopyUploader] = None
+        self._download_hints = DownloadBatchHintCache()
+        self._upload_extensions = parse_extensions(DEFAULT_UPLOAD_EXTENSIONS)
         self._config: Dict[str, Any] = {}
         self._cms_domain: str = "http://10.10.10.40:9526"
         self._cms_api_token: str = "cloud_media_sync"
@@ -91,6 +95,15 @@ class CD2UploadNotify(_PluginBase):
             self._send_notify = bool(cfg.get("send_notify", False))
 
             watch_dirs = parse_watch_dirs(cfg.get("watch_dirs"))
+            single_debounce = _safe_int(
+                cfg.get("debounce_seconds"), default=10, minimum=1, maximum=1800
+            )
+            multi_debounce = _safe_int(
+                cfg.get("multi_debounce_seconds"),
+                default=120,
+                minimum=single_debounce,
+                maximum=3600,
+            )
             monitor_cfg = MonitorConfig(
                 host=str(cfg.get("cd2_host") or "10.10.10.40").strip(),
                 port=str(cfg.get("cd2_port") or "19798").strip(),
@@ -98,9 +111,8 @@ class CD2UploadNotify(_PluginBase):
                 username=str(cfg.get("cd2_username") or "").strip(),
                 password=str(cfg.get("cd2_password") or ""),
                 watch_dirs=watch_dirs,
-                debounce_seconds=_safe_int(
-                    cfg.get("debounce_seconds"), default=10, minimum=1, maximum=1800
-                ),
+                debounce_seconds=single_debounce,
+                multi_debounce_seconds=multi_debounce,
                 poll_interval=_safe_int(
                     cfg.get("poll_interval"), default=3, minimum=1, maximum=300
                 ),
@@ -108,14 +120,16 @@ class CD2UploadNotify(_PluginBase):
                 watch_fs_change=bool(cfg.get("watch_fs_change", True)),
             )
 
+            extensions = parse_extensions(
+                cfg.get("upload_extensions")
+                if cfg.get("upload_extensions") is not None
+                else DEFAULT_UPLOAD_EXTENSIONS
+            )
+            self._upload_extensions = extensions
             upload_cfg = AutoUploadConfig(
                 enabled=bool(cfg.get("auto_upload_enabled", False)),
                 mappings=parse_mapping_rules(cfg.get("upload_mappings")),
-                extensions=parse_extensions(
-                    cfg.get("upload_extensions")
-                    if cfg.get("upload_extensions") is not None
-                    else DEFAULT_UPLOAD_EXTENSIONS
-                ),
+                extensions=extensions,
                 conflict_policy=str(cfg.get("copy_conflict_policy") or "skip").strip().lower(),
                 preserve_structure=True,
             )
@@ -188,18 +202,48 @@ class CD2UploadNotify(_PluginBase):
                         f"冲突策略：{upload_cfg.conflict_policy}"
                     )
 
-    @eventmanager.register(EventType.TransferComplete)
-    def on_transfer_complete(self, event: Event) -> None:
-        """监听 MoviePilot 原生整理完成事件，将刚硬链接出的本地媒体提交给 CD2 原生 CopyFile。"""
+    @eventmanager.register(EventType.DownloadAdded)
+    def on_download_added(self, event: Event) -> None:
+        """监听 MP 添加下载事件，预先识别电影/单集与多集/整季包并按 hash 缓存。"""
         with self._lock:
             enabled = self._enabled
+        if not enabled:
+            return
+        recorded = self._download_hints.record_download_added(event.event_data)
+        if recorded is not None:
+            dl_hash, is_multi, reason = recorded
+            if is_multi:
+                logger.info(
+                    f"[CD2上传监控] 捕获多集/整季下载任务（hash={dl_hash[:8]}，{reason}），"
+                    "后续整理上传将自动启用多集长静默防抖"
+                )
+
+    @eventmanager.register(EventType.TransferComplete)
+    def on_transfer_complete(self, event: Event) -> None:
+        """监听 MoviePilot 原生整理完成事件：智能判定单集/多集防抖，并按需投递 CD2 CopyFile。"""
+        with self._lock:
+            enabled = self._enabled
+            monitor = self._monitor
             uploader = self._uploader
-        if not enabled or uploader is None:
+            extensions = set(self._upload_extensions)
+        if not enabled:
             return
         local_paths = extract_local_transfer_paths(event.event_data)
         if not local_paths:
             return
-        uploader.enqueue_local_paths(local_paths)
+
+        if monitor is not None:
+            is_multi, reason = classify_transfer_batch(
+                event.event_data,
+                local_paths,
+                hint_cache=self._download_hints,
+                extensions=extensions,
+            )
+            if is_multi:
+                monitor.mark_batch_multi_episode(reason)
+
+        if uploader is not None:
+            uploader.enqueue_local_paths(local_paths)
 
     def get_state(self) -> bool:
         """返回插件启用状态。"""
@@ -565,13 +609,13 @@ class CD2UploadNotify(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
+                                "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {
                                         "component": "VTextField",
                                         "props": {
                                             "model": "debounce_seconds",
-                                            "label": "静默等待时间（秒）",
+                                            "label": "电影/单集静默时间（秒）",
                                             "type": "number",
                                             "placeholder": "10",
                                         },
@@ -580,7 +624,22 @@ class CD2UploadNotify(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "multi_debounce_seconds",
+                                            "label": "多集/整部剧静默时间（秒）",
+                                            "type": "number",
+                                            "placeholder": "120",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {
                                         "component": "VTextField",
@@ -593,9 +652,14 @@ class CD2UploadNotify(_PluginBase):
                                     }
                                 ],
                             },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
+                                "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {
                                         "component": "VSwitch",
@@ -608,7 +672,7 @@ class CD2UploadNotify(_PluginBase):
                             },
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 3},
+                                "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {
                                         "component": "VSwitch",
@@ -719,6 +783,7 @@ class CD2UploadNotify(_PluginBase):
             "upload_mappings": DEFAULT_UPLOAD_MAPPINGS,
             "watch_dirs": "/459T/Cloud-Media-SynC/待整理文件夹",
             "debounce_seconds": 10,
+            "multi_debounce_seconds": 120,
             "poll_interval": 3,
             "only_backup": False,
             "watch_fs_change": True,
@@ -747,6 +812,12 @@ class CD2UploadNotify(_PluginBase):
         last_error = status.get("last_error") or ""
         watch_dirs_text = "、".join(status.get("watch_dirs") or []) or "全部目录"
 
+        debounce_mode = status.get("debounce_mode") or "单集快速"
+        effective_debounce = status.get("effective_debounce_seconds") or status.get(
+            "debounce_seconds", 10
+        )
+        multi_reason = status.get("multi_reason") or ""
+
         cards: List[dict] = [
             {
                 "component": "VAlert",
@@ -757,6 +828,9 @@ class CD2UploadNotify(_PluginBase):
                     "text": (
                         f"状态：{mode} ｜ 地址：{status.get('address', '-')}（{status.get('auth_mode', '-')}）"
                         f" ｜ 监控目录：{watch_dirs_text}"
+                        f" ｜ 防抖策略：{debounce_mode}({effective_debounce}s"
+                        + (f"·{multi_reason}" if multi_reason else "")
+                        + ")"
                         f" ｜ 活跃上传：{status.get('active_count', 0)}"
                         f" ｜ 待触发文件：{status.get('pending_count', 0)}"
                         + (

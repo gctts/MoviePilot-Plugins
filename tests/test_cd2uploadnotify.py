@@ -37,8 +37,12 @@ AutoUploadConfig = _uploader_mod.AutoUploadConfig
 CONFLICT_OVERWRITE = _uploader_mod.CONFLICT_OVERWRITE
 CONFLICT_SKIP = _uploader_mod.CONFLICT_SKIP
 CloudDriveCopyUploader = _uploader_mod.CloudDriveCopyUploader
+DownloadBatchHintCache = _uploader_mod.DownloadBatchHintCache
 build_upload_job = _uploader_mod.build_upload_job
+classify_transfer_batch = _uploader_mod.classify_transfer_batch
+detect_multi_episode_source_dir = _uploader_mod.detect_multi_episode_source_dir
 extract_local_transfer_paths = _uploader_mod.extract_local_transfer_paths
+is_multi_episode_from_meta = _uploader_mod.is_multi_episode_from_meta
 parse_extensions = _uploader_mod.parse_extensions
 parse_mapping_rules = _uploader_mod.parse_mapping_rules
 
@@ -391,6 +395,7 @@ class TestCloudDriveUploadMonitorIntegration(unittest.TestCase):
             api_token="tok",
             watch_dirs=["/459T/Cloud-Media-SynC/待整理文件夹"],
             debounce_seconds=1,
+            multi_debounce_seconds=1,
             poll_interval=1,
             active_recheck_seconds=1,
         )
@@ -709,6 +714,182 @@ class TestAutoUploadCopyUploader(unittest.TestCase):
             )
         finally:
             uploader.stop(timeout=2.0)
+
+
+class TestAdaptiveDebounceAndDownloadClassification(unittest.TestCase):
+    WATCH = ["/459T/Cloud-Media-SynC/待整理文件夹"]
+
+    def test_single_vs_multi_debounce_and_reset_after_dispatch(self) -> None:
+        clock = FakeClock()
+        tracker = UploadDebounceTracker(
+            watch_dirs=self.WATCH,
+            debounce_seconds=10,
+            multi_debounce_seconds=120,
+            clock=clock,
+        )
+
+        # 场景 1：单部电影 → 10 秒触发
+        tracker.handle_upload_info(
+            "m1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/华语电影/功夫 (2026)/功夫.mkv",
+            STATUS_FINISH,
+        )
+        self.assertEqual(tracker.current_debounce_seconds(), 10)
+        clock.advance(9.5)
+        self.assertFalse(tracker.ready_to_dispatch())
+        clock.advance(0.6)
+        self.assertTrue(tracker.ready_to_dispatch())
+        p1 = tracker.begin_dispatch()
+        assert p1 is not None
+        tracker.finish_dispatch(p1, success=True)
+
+        # 场景 2：MP 提前标记整季剧（第 1 集刚上传完就应等待 120 秒而非 10 秒）
+        self.assertTrue(tracker.mark_multi_episode("MP下载任务为多集(整季包)"))
+        tracker.handle_upload_info(
+            "tv1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/国产剧/古乐风华录/Season 01/S01E01.mkv",
+            STATUS_FINISH,
+        )
+        self.assertEqual(tracker.current_debounce_seconds(), 120)
+        clock.advance(60)
+        self.assertFalse(tracker.ready_to_dispatch())
+        clock.advance(60.5)
+        self.assertTrue(tracker.ready_to_dispatch())
+        p2 = tracker.begin_dispatch()
+        assert p2 is not None
+        tracker.finish_dispatch(p2, success=True)
+
+        # 触发完成后应自动复位为 10 秒快速模式
+        self.assertEqual(tracker.current_debounce_seconds(), 10)
+
+        # 场景 3：未提前标记，但同一批次累计 >= 2 个文件 → 自动升级为 120 秒
+        tracker.handle_upload_info(
+            "b1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/国产剧/新聊斋/S01E01.mkv",
+            STATUS_FINISH,
+        )
+        self.assertEqual(tracker.current_debounce_seconds(), 10)
+        tracker.handle_upload_info(
+            "b2",
+            "/459T/Cloud-Media-SynC/待整理文件夹/国产剧/新聊斋/S01E02.mkv",
+            STATUS_FINISH,
+        )
+        self.assertEqual(tracker.current_debounce_seconds(), 120)
+        clock.advance(30)
+        self.assertFalse(tracker.ready_to_dispatch())
+        clock.advance(91)
+        self.assertTrue(tracker.ready_to_dispatch())
+
+    def test_download_added_hint_and_meta_classification(self) -> None:
+        cache = DownloadBatchHintCache()
+
+        # 电影下载
+        res_movie = cache.record_download_added(
+            {
+                "hash": "HASH_MOVIE",
+                "context": SimpleNamespace(
+                    media_info=SimpleNamespace(type="电影"),
+                    meta_info=SimpleNamespace(type="电影", begin_episode=None, end_episode=None),
+                    torrent_info=SimpleNamespace(title="Kungfu.2026.2160p.WEB-DL.mkv"),
+                ),
+            }
+        )
+        self.assertEqual(res_movie[:2], ("hash_movie", False))
+
+        # 单集剧集下载
+        res_single_ep = cache.record_download_added(
+            {
+                "hash": "HASH_SINGLE_EP",
+                "context": SimpleNamespace(
+                    media_info=SimpleNamespace(type="电视剧"),
+                    meta_info=SimpleNamespace(
+                        type="电视剧",
+                        begin_season=1,
+                        begin_episode=5,
+                        end_episode=None,
+                        episode_list=[5],
+                    ),
+                    torrent_info=SimpleNamespace(title="新聊斋.S01E05.2160p.WEB-DL.mkv"),
+                ),
+            }
+        )
+        self.assertEqual(res_single_ep[:2], ("hash_single_ep", False))
+
+        # 整季包下载（无单集号，仅有季号）
+        res_season = cache.record_download_added(
+            {
+                "hash": "HASH_SEASON",
+                "context": SimpleNamespace(
+                    media_info=SimpleNamespace(type="电视剧"),
+                    meta_info=SimpleNamespace(
+                        type="电视剧",
+                        begin_season=1,
+                        begin_episode=None,
+                        end_episode=None,
+                        episode_list=[],
+                    ),
+                    torrent_info=SimpleNamespace(title="[古乐风华录].The.Melody.of.Love.S01.2026.2160p"),
+                ),
+            }
+        )
+        self.assertTrue(res_season[1])
+
+        # TransferComplete 第 1 集通过 hash 命中整季缓存 → 立刻识别多集
+        is_multi, reason = classify_transfer_batch(
+            {
+                "download_hash": "HASH_SEASON",
+                "mediainfo": SimpleNamespace(type="电视剧"),
+                "meta": SimpleNamespace(type="电视剧", begin_episode=1, end_episode=None, episode_list=[1]),
+                "transferinfo": SimpleNamespace(file_count=1),
+            },
+            ["/Media/Emby/电视剧/国产剧/古乐风华录/Season 01/S01E01.mkv"],
+            hint_cache=cache,
+        )
+        self.assertTrue(is_multi)
+        self.assertIn("MP下载任务为多集", reason)
+
+        # TransferComplete 单集剧集 → 不切多集，走 10 秒快速
+        is_multi_single, _ = classify_transfer_batch(
+            {
+                "download_hash": "HASH_SINGLE_EP",
+                "mediainfo": SimpleNamespace(type="电视剧"),
+                "meta": SimpleNamespace(type="电视剧", begin_episode=5, end_episode=None, episode_list=[5]),
+                "transferinfo": SimpleNamespace(file_count=1),
+            },
+            ["/Media/Emby/电视剧/国产剧/新聊斋/Season 01/S01E05.mkv"],
+            hint_cache=cache,
+        )
+        self.assertFalse(is_multi_single)
+
+    def test_source_dir_fallback_for_multi_episode_and_generic_dir_guard(self) -> None:
+        import tempfile
+
+        exts = parse_extensions("mkv,mp4")
+        with tempfile.TemporaryDirectory() as td:
+            # 独立剧集种子目录包含 2 个视频 → 识别为多集
+            season_dir = Path(td) / "[古乐风华录].S01.2026"
+            season_dir.mkdir()
+            f1 = season_dir / "S01E01.mkv"
+            f2 = season_dir / "S01E02.mkv"
+            f1.write_bytes(b"0" * 1024)
+            f2.write_bytes(b"0" * 1024)
+            ok, reason = detect_multi_episode_source_dir(
+                str(f1), extensions=exts, min_video_bytes=100
+            )
+            self.assertTrue(ok)
+            self.assertIn("同下载目录含多集视频", reason)
+
+            # 通用顶层分类目录（如 华语电影）即使多个文件也绝不误判
+            generic_dir = Path(td) / "华语电影"
+            generic_dir.mkdir()
+            g1 = generic_dir / "a.mkv"
+            g2 = generic_dir / "b.mkv"
+            g1.write_bytes(b"0" * 1024)
+            g2.write_bytes(b"0" * 1024)
+            ok_generic, _ = detect_multi_episode_source_dir(
+                str(g1), extensions=exts, min_video_bytes=100
+            )
+            self.assertFalse(ok_generic)
 
 
 if __name__ == "__main__":

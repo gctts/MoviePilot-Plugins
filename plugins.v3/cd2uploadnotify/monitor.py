@@ -231,6 +231,7 @@ class MonitorConfig:
         default_factory=lambda: ["/459T/Cloud-Media-SynC/待整理文件夹"]
     )
     debounce_seconds: int = 10
+    multi_debounce_seconds: int = 120
     poll_interval: int = 3
     active_recheck_seconds: int = 0
     only_backup: bool = False
@@ -240,6 +241,10 @@ class MonitorConfig:
 
     def __post_init__(self) -> None:
         self.api_token = clean_api_token(self.api_token)
+        self.debounce_seconds = max(1, int(self.debounce_seconds))
+        self.multi_debounce_seconds = max(
+            self.debounce_seconds, int(self.multi_debounce_seconds)
+        )
 
     @property
     def effective_active_recheck_seconds(self) -> int:
@@ -290,6 +295,7 @@ class UploadDebounceTracker:
         self,
         watch_dirs: Sequence[str],
         debounce_seconds: int = 10,
+        multi_debounce_seconds: Optional[int] = None,
         only_backup: bool = False,
         watch_fs_change: bool = True,
         retry_delay_seconds: int = 15,
@@ -299,6 +305,11 @@ class UploadDebounceTracker:
         self._lock = RLock()
         self._watch_dirs = parse_watch_dirs(list(watch_dirs))
         self._debounce_seconds = max(1, int(debounce_seconds))
+        self._multi_debounce_seconds = (
+            max(self._debounce_seconds, int(multi_debounce_seconds))
+            if multi_debounce_seconds is not None
+            else self._debounce_seconds
+        )
         self._only_backup = bool(only_backup)
         self._watch_fs_change = bool(watch_fs_change)
         self._retry_delay_seconds = max(3, int(retry_delay_seconds))
@@ -307,10 +318,47 @@ class UploadDebounceTracker:
 
         self._active_tasks: Dict[str, str] = {}
         self._completed_files: Dict[str, str] = {}
+        self._batch_multi_episode: bool = False
+        self._batch_multi_reason: str = ""
         self._last_activity_ts: float = 0.0
         self._next_retry_ts: float = 0.0
         self._retry_count: int = 0
         self._dispatching: bool = False
+
+    def _auto_upgrade_multi_if_needed(self) -> None:
+        """若本批次累计出现 >= 2 个不同目标文件，自动升级为多集长静默模式。"""
+        if self._batch_multi_episode:
+            return
+        if self._multi_debounce_seconds <= self._debounce_seconds:
+            return
+        distinct_files = set(self._completed_files.values()) | set(
+            self._active_tasks.values()
+        )
+        if len(distinct_files) >= 2:
+            self._batch_multi_episode = True
+            self._batch_multi_reason = f"批次累计 {len(distinct_files)} 个文件"
+
+    def mark_multi_episode(self, reason: str = "多集/整部剧") -> bool:
+        """
+        主动将当前（或即将开始的）上传批次标记为多集长静默模式。
+
+        返回 True 表示本次首次触发模式切换（便于去重打印日志）。
+        """
+        with self._lock:
+            changed = not self._batch_multi_episode
+            self._batch_multi_episode = True
+            if reason and (changed or not self._batch_multi_reason):
+                self._batch_multi_reason = reason
+            if self._completed_files or self._active_tasks:
+                self._last_activity_ts = self._clock()
+            return changed
+
+    def current_debounce_seconds(self) -> int:
+        """返回当前批次实际生效的静默等待秒数。"""
+        with self._lock:
+            if self._batch_multi_episode:
+                return self._multi_debounce_seconds
+            return self._debounce_seconds
 
     def _matches_upload_item(self, dest_path: str, operator_type: Any) -> bool:
         if self._only_backup and not is_backup_operator(operator_type):
@@ -337,12 +385,14 @@ class UploadDebounceTracker:
         with self._lock:
             if state == "active":
                 self._active_tasks[task_key] = norm_path
+                self._auto_upgrade_multi_if_needed()
                 self._last_activity_ts = now
                 self._next_retry_ts = 0.0
                 return "active"
             if state == "finish":
                 self._active_tasks.pop(task_key, None)
                 self._completed_files[task_key] = norm_path
+                self._auto_upgrade_multi_if_needed()
                 self._last_activity_ts = now
                 self._next_retry_ts = 0.0
                 self._retry_count = 0
@@ -403,6 +453,7 @@ class UploadDebounceTracker:
         now = self._clock()
         with self._lock:
             self._completed_files[f"fs:{target}"] = target
+            self._auto_upgrade_multi_if_needed()
             self._last_activity_ts = now
             self._next_retry_ts = 0.0
             self._retry_count = 0
@@ -455,6 +506,7 @@ class UploadDebounceTracker:
                     promoted += 1
 
             if seen_active or promoted > 0:
+                self._auto_upgrade_multi_if_needed()
                 self._last_activity_ts = now
                 self._next_retry_ts = 0.0
                 if promoted > 0:
@@ -483,7 +535,12 @@ class UploadDebounceTracker:
                 return False
             if self._next_retry_ts and now < self._next_retry_ts:
                 return False
-            return (now - self._last_activity_ts) >= self._debounce_seconds
+            target_debounce = (
+                self._multi_debounce_seconds
+                if self._batch_multi_episode
+                else self._debounce_seconds
+            )
+            return (now - self._last_activity_ts) >= target_debounce
 
     def begin_dispatch(self) -> Optional[BatchPayload]:
         """锁定并取出当前批次快照准备发送。"""
@@ -500,7 +557,7 @@ class UploadDebounceTracker:
             )
 
     def finish_dispatch(self, payload: BatchPayload, success: bool) -> None:
-        """结束一次通知：成功则移除已通知 key；失败则保留批次并安排重试。"""
+        """结束一次通知：成功则移除已通知 key 并在队列清空时复位多集标记；失败则保留批次重试。"""
         now = self._clock()
         with self._lock:
             self._dispatching = False
@@ -509,6 +566,9 @@ class UploadDebounceTracker:
                     self._completed_files.pop(key, None)
                 self._retry_count = 0
                 self._next_retry_ts = 0.0
+                if not self._completed_files and not self._active_tasks:
+                    self._batch_multi_episode = False
+                    self._batch_multi_reason = ""
             else:
                 self._retry_count += 1
                 if self._retry_count > self._max_retries:
@@ -516,6 +576,9 @@ class UploadDebounceTracker:
                         self._completed_files.pop(key, None)
                     self._retry_count = 0
                     self._next_retry_ts = 0.0
+                    if not self._completed_files and not self._active_tasks:
+                        self._batch_multi_episode = False
+                        self._batch_multi_reason = ""
                 else:
                     self._next_retry_ts = now + self._retry_delay_seconds
 
@@ -523,14 +586,22 @@ class UploadDebounceTracker:
         """返回供详情页展示的只读状态快照。"""
         now = self._clock()
         with self._lock:
+            effective_debounce = (
+                self._multi_debounce_seconds
+                if self._batch_multi_episode
+                else self._debounce_seconds
+            )
             remaining = 0.0
             if self._completed_files and not self._active_tasks:
-                remaining = max(0.0, self._debounce_seconds - (now - self._last_activity_ts))
+                remaining = max(0.0, effective_debounce - (now - self._last_activity_ts))
             return {
                 "active_count": len(self._active_tasks),
                 "active_files": list(self._active_tasks.values())[:5],
                 "pending_count": len(self._completed_files),
                 "pending_files": list(dict.fromkeys(self._completed_files.values()))[:5],
+                "debounce_mode": "多集长静默" if self._batch_multi_episode else "单集快速",
+                "effective_debounce_seconds": effective_debounce,
+                "multi_reason": self._batch_multi_reason,
                 "debounce_remaining_secs": round(remaining, 1),
                 "retry_count": self._retry_count,
                 "dispatching": self._dispatching,
@@ -555,6 +626,7 @@ class CloudDriveUploadMonitor:
         self._tracker = UploadDebounceTracker(
             watch_dirs=config.watch_dirs,
             debounce_seconds=config.debounce_seconds,
+            multi_debounce_seconds=config.multi_debounce_seconds,
             only_backup=config.only_backup,
             watch_fs_change=config.watch_fs_change,
             retry_delay_seconds=config.retry_delay_seconds,
@@ -1000,6 +1072,14 @@ class CloudDriveUploadMonitor:
             except Exception as err:
                 self._logger.error(f"[CD2上传监控] 分发线程异常：{type(err).__name__}: {err}")
             self._stop_event.wait(1.0)
+
+    def mark_batch_multi_episode(self, reason: str = "多集/整部剧") -> None:
+        """将当前或即将到来的上传批次切换为多集长静默防抖模式。"""
+        if self._tracker.mark_multi_episode(reason):
+            self._logger.info(
+                f"[CD2上传监控] 检测到多集/整部剧（{reason}），本批次静默防抖延长至 "
+                f"{self._config.multi_debounce_seconds} 秒"
+            )
 
     def get_shared_client(self) -> Any:
         """返回当前活跃的 gRPC 客户端（若已连接），供同插件内安全复用。"""
