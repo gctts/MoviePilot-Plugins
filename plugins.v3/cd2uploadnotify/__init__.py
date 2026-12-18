@@ -1,4 +1,4 @@
-"""MoviePilot V3 插件：监控 CloudDrive2 上传任务并在静默期后通知 CMS 自动整理与增量同步。"""
+"""MoviePilot V3 插件：监控 MP 整理自动提交 CloudDrive2 上传，并在上传静默防抖后通知 CMS 自动整理与增量同步。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ from datetime import datetime
 from threading import RLock
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.schemas.types import MessageType
+from app.schemas.types import EventType, MessageType
+from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.network import RequestUtils
 from app.sdk.plugin import _PluginBase
@@ -16,6 +17,15 @@ from .monitor import (
     CloudDriveUploadMonitor,
     MonitorConfig,
     parse_watch_dirs,
+)
+from .uploader import (
+    AutoUploadConfig,
+    CloudDriveCopyUploader,
+    DEFAULT_UPLOAD_EXTENSIONS,
+    DEFAULT_UPLOAD_MAPPINGS,
+    extract_local_transfer_paths,
+    parse_extensions,
+    parse_mapping_rules,
 )
 
 
@@ -29,16 +39,16 @@ def _safe_int(value: Any, default: int, minimum: int = 1, maximum: int = 3600) -
 
 
 class CD2UploadNotify(_PluginBase):
-    """监控 CloudDrive2 目标目录上传任务，上传完成静默防抖后通知 CMS 自动整理与增量同步。"""
+    """监控 MP 整理硬链接自动触发 CloudDrive2 原生秒传/上传，并在上传完成静默防抖后通知 CMS。"""
 
     # 插件名称
     plugin_name = "CD2上传通知CMS"
     # 插件描述
-    plugin_desc = "实时监控 CloudDrive2 上传任务，目标目录上传完成静默防抖后自动通知 CMS 执行自动整理与增量同步。"
+    plugin_desc = "支持 MP 整理硬链接完成后自动投递 CloudDrive2 原生上传（优先秒传，失败走流量），上传完成静默防抖后自动通知 CMS 执行自动整理与增量同步。"
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png"
     # 插件版本
-    plugin_version = "1.0.1"
+    plugin_version = "1.1.0"
     # 插件作者
     plugin_author = "gctts"
     # 作者主页
@@ -57,6 +67,7 @@ class CD2UploadNotify(_PluginBase):
         self._lock = RLock()
         self._enabled: bool = False
         self._monitor: Optional[CloudDriveUploadMonitor] = None
+        self._uploader: Optional[CloudDriveCopyUploader] = None
         self._config: Dict[str, Any] = {}
         self._cms_domain: str = "http://10.10.10.40:9526"
         self._cms_api_token: str = "cloud_media_sync"
@@ -65,7 +76,7 @@ class CD2UploadNotify(_PluginBase):
         self._last_check_result: Optional[Dict[str, Any]] = None
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
-        """加载配置，按需执行一次自检/手动触发，并重启后台监控线程。"""
+        """加载配置，按需执行一次自检/手动触发，并重启后台监控与自动上传线程。"""
         self.stop_service()
         cfg = dict(config or {})
 
@@ -97,6 +108,18 @@ class CD2UploadNotify(_PluginBase):
                 watch_fs_change=bool(cfg.get("watch_fs_change", True)),
             )
 
+            upload_cfg = AutoUploadConfig(
+                enabled=bool(cfg.get("auto_upload_enabled", False)),
+                mappings=parse_mapping_rules(cfg.get("upload_mappings")),
+                extensions=parse_extensions(
+                    cfg.get("upload_extensions")
+                    if cfg.get("upload_extensions") is not None
+                    else DEFAULT_UPLOAD_EXTENSIONS
+                ),
+                conflict_policy=str(cfg.get("copy_conflict_policy") or "skip").strip().lower(),
+                preserve_structure=True,
+            )
+
             test_connection = bool(cfg.get("test_connection", False))
             trigger_now = bool(cfg.get("trigger_now", False))
 
@@ -115,7 +138,15 @@ class CD2UploadNotify(_PluginBase):
                 on_trigger=self._notify_cms,
                 logger=logger,
             )
+            uploader = CloudDriveCopyUploader(
+                monitor_config=monitor_cfg,
+                upload_config=upload_cfg,
+                logger=logger,
+                shared_client_getter=monitor.get_shared_client,
+                on_record=self._append_upload_history,
+            )
             self._monitor = monitor
+            self._uploader = uploader
 
         if test_connection:
             check_res = monitor.test_connection()
@@ -145,6 +176,30 @@ class CD2UploadNotify(_PluginBase):
                 )
                 return
             monitor.start()
+            if upload_cfg.enabled:
+                if not upload_cfg.mappings:
+                    logger.warning(
+                        "[CD2自动上传] 已开启 MP 整理自动上传，但尚未配置有效的路径映射规则"
+                    )
+                else:
+                    uploader.start()
+                    logger.info(
+                        f"[CD2自动上传] 已启用，加载 {len(upload_cfg.mappings)} 条映射规则，"
+                        f"冲突策略：{upload_cfg.conflict_policy}"
+                    )
+
+    @eventmanager.register(EventType.TransferComplete)
+    def on_transfer_complete(self, event: Event) -> None:
+        """监听 MoviePilot 原生整理完成事件，将刚硬链接出的本地媒体提交给 CD2 原生 CopyFile。"""
+        with self._lock:
+            enabled = self._enabled
+            uploader = self._uploader
+        if not enabled or uploader is None:
+            return
+        local_paths = extract_local_transfer_paths(event.event_data)
+        if not local_paths:
+            return
+        uploader.enqueue_local_paths(local_paths)
 
     def get_state(self) -> bool:
         """返回插件启用状态。"""
@@ -160,7 +215,7 @@ class CD2UploadNotify(_PluginBase):
         return []
 
     def get_service(self) -> List[Dict[str, Any]]:
-        """使用独立守护线程维持 gRPC 实时流，无需额外 Cron 定时任务。"""
+        """使用独立守护线程维持 gRPC 实时流与异步投递队列，无需额外 Cron 定时任务。"""
         return []
 
     def _notify_cms(self, payload: BatchPayload, manual: bool = False) -> bool:
@@ -242,7 +297,7 @@ class CD2UploadNotify(_PluginBase):
         detail: str,
         manual: bool = False,
     ) -> None:
-        """持久化最近 N 条通知记录供详情页查看。"""
+        """持久化最近 N 条 CMS 通知记录供详情页查看。"""
         try:
             history = self.get_data("history") or []
             if not isinstance(history, list):
@@ -260,6 +315,17 @@ class CD2UploadNotify(_PluginBase):
             self.save_data("history", history[: self._MAX_HISTORY])
         except Exception as err:
             logger.warning(f"[CD2上传监控] 保存触发历史失败：{type(err).__name__}")
+
+    def _append_upload_history(self, record: Dict[str, Any]) -> None:
+        """持久化最近 N 条 MP 整理自动投递 CD2 记录。"""
+        try:
+            history = self.get_data("upload_history") or []
+            if not isinstance(history, list):
+                history = []
+            history.insert(0, record)
+            self.save_data("upload_history", history[: self._MAX_HISTORY])
+        except Exception as err:
+            logger.warning(f"[CD2自动上传] 保存投递历史失败：{type(err).__name__}")
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """拼装插件配置表单与默认值。"""
@@ -409,14 +475,84 @@ class CD2UploadNotify(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "auto_upload_enabled",
+                                            "label": "MP整理硬链接后自动触发CD2上传",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSelect",
+                                        "props": {
+                                            "model": "copy_conflict_policy",
+                                            "label": "CD2重名冲突策略",
+                                            "items": [
+                                                {"title": "跳过 (Skip)", "value": "skip"},
+                                                {"title": "覆盖 (Overwrite)", "value": "overwrite"},
+                                                {"title": "重命名 (Rename)", "value": "rename"},
+                                            ],
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "upload_extensions",
+                                            "label": "自动上传后缀白名单（逗号分隔）",
+                                            "placeholder": DEFAULT_UPLOAD_EXTENSIONS,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {
+                                        "component": "VTextarea",
+                                        "props": {
+                                            "model": "upload_mappings",
+                                            "label": "MP整理自动上传映射规则（每行一条：MP本地路径|CD2源路径|CD2目标目录，保留相对子目录结构）",
+                                            "rows": 3,
+                                            "placeholder": DEFAULT_UPLOAD_MAPPINGS,
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12},
                                 "content": [
                                     {
                                         "component": "VTextarea",
                                         "props": {
                                             "model": "watch_dirs",
-                                            "label": "监控目标目录（每行一个，留空则监控全部上传）",
-                                            "rows": 3,
+                                            "label": "监控目标目录（每行一个，上传完成静默防抖后通知CMS；留空则监控全部上传）",
+                                            "rows": 2,
                                             "placeholder": "/459T/Cloud-Media-SynC/待整理文件夹",
                                         },
                                     }
@@ -555,10 +691,9 @@ class CD2UploadNotify(_PluginBase):
                                             "type": "info",
                                             "variant": "tonal",
                                             "text": (
-                                                "推荐在 CloudDrive2 网页端「系统管理 → API 令牌」中勾选："
-                                                "「获取传输任务 (allow_get_transfer_tasks)」与"
-                                                "「推送消息 (allow_push_message)」。使用 API 令牌为纯内网本地认证，"
-                                                "不受官方账号服务器网络波动影响。"
+                                                "开启「MP整理硬链接后自动触发CD2上传」后，插件会通过 CD2 原生 CopyFile "
+                                                "直接提交上传（自动优先 115 秒传，不能秒传时走流量上传），建议同时关闭 CD2 "
+                                                "中重复的实时备份任务，并将「仅监控备份任务」保持关闭。"
                                             ),
                                         },
                                     }
@@ -578,6 +713,10 @@ class CD2UploadNotify(_PluginBase):
             "cd2_api_token": "",
             "cd2_username": "",
             "cd2_password": "",
+            "auto_upload_enabled": False,
+            "copy_conflict_policy": "skip",
+            "upload_extensions": DEFAULT_UPLOAD_EXTENSIONS,
+            "upload_mappings": DEFAULT_UPLOAD_MAPPINGS,
             "watch_dirs": "/459T/Cloud-Media-SynC/待整理文件夹",
             "debounce_seconds": 10,
             "poll_interval": 3,
@@ -589,15 +728,20 @@ class CD2UploadNotify(_PluginBase):
         }
 
     def get_page(self) -> List[dict]:
-        """渲染运行状态与最近通知历史详情页。"""
+        """渲染运行状态、自动上传投递记录与 CMS 通知历史详情页。"""
         with self._lock:
             monitor = self._monitor
+            uploader = self._uploader
             last_check = self._last_check_result or self.get_data("last_check")
 
         status = monitor.get_status() if monitor else {}
+        upload_status = uploader.get_status() if uploader else {}
         history = self.get_data("history") or []
         if not isinstance(history, list):
             history = []
+        upload_history = self.get_data("upload_history") or []
+        if not isinstance(upload_history, list):
+            upload_history = []
 
         mode = status.get("mode") or ("未启用" if not self._enabled else "未启动")
         last_error = status.get("last_error") or ""
@@ -626,6 +770,27 @@ class CD2UploadNotify(_PluginBase):
             }
         ]
 
+        if upload_status:
+            up_enabled = bool(upload_status.get("enabled"))
+            cards.append(
+                {
+                    "component": "VAlert",
+                    "props": {
+                        "type": "success" if up_enabled else "info",
+                        "variant": "tonal",
+                        "class": "mb-3",
+                        "text": (
+                            f"MP整理自动上传：{'已启用' if up_enabled else '未启用'}"
+                            f" ｜ 映射规则：{upload_status.get('rules_count', 0)} 条"
+                            f" ｜ 冲突策略：{upload_status.get('conflict_policy', 'skip')}"
+                            f" ｜ 待投递队列：{upload_status.get('queue_size', 0)}"
+                            f" ｜ 本次已投递：{upload_status.get('submitted_count', 0)}"
+                            f"（失败 {upload_status.get('failed_count', 0)}）"
+                        ),
+                    },
+                }
+            )
+
         if isinstance(last_check, dict) and last_check.get("message"):
             cards.append(
                 {
@@ -639,10 +804,11 @@ class CD2UploadNotify(_PluginBase):
                 }
             )
 
-        rows = []
-        for item in history[:20]:
+        # CMS 通知记录表
+        cms_rows = []
+        for item in history[:15]:
             ok = bool(item.get("success"))
-            rows.append(
+            cms_rows.append(
                 {
                     "component": "tr",
                     "content": [
@@ -650,24 +816,20 @@ class CD2UploadNotify(_PluginBase):
                         {"component": "td", "text": str(item.get("mode", ""))},
                         {"component": "td", "text": str(item.get("file_count", 0))},
                         {"component": "td", "text": str(item.get("sample", ""))},
-                        {
-                            "component": "td",
-                            "text": "成功" if ok else "失败",
-                        },
+                        {"component": "td", "text": "成功" if ok else "失败"},
                         {"component": "td", "text": str(item.get("detail", ""))},
                     ],
                 }
             )
-
-        if not rows:
-            rows.append(
+        if not cms_rows:
+            cms_rows.append(
                 {
                     "component": "tr",
                     "content": [
                         {
                             "component": "td",
                             "props": {"colspan": 6, "class": "text-center"},
-                            "text": "暂无触发记录",
+                            "text": "暂无 CMS 触发记录",
                         }
                     ],
                 }
@@ -676,7 +838,7 @@ class CD2UploadNotify(_PluginBase):
         cards.append(
             {
                 "component": "VTable",
-                "props": {"hover": True, "density": "compact"},
+                "props": {"hover": True, "density": "compact", "class": "mb-4"},
                 "content": [
                     {
                         "component": "thead",
@@ -684,7 +846,7 @@ class CD2UploadNotify(_PluginBase):
                             {
                                 "component": "tr",
                                 "content": [
-                                    {"component": "th", "text": "时间"},
+                                    {"component": "th", "text": "CMS触发时间"},
                                     {"component": "th", "text": "方式"},
                                     {"component": "th", "text": "文件数"},
                                     {"component": "th", "text": "样例路径"},
@@ -694,10 +856,66 @@ class CD2UploadNotify(_PluginBase):
                             }
                         ],
                     },
-                    {"component": "tbody", "content": rows},
+                    {"component": "tbody", "content": cms_rows},
                 ],
             }
         )
+
+        # MP 自动投递 CD2 记录表
+        if upload_history or upload_status.get("enabled"):
+            up_rows = []
+            for item in upload_history[:15]:
+                ok = bool(item.get("success"))
+                up_rows.append(
+                    {
+                        "component": "tr",
+                        "content": [
+                            {"component": "td", "text": str(item.get("time", ""))},
+                            {"component": "td", "text": str(item.get("source", ""))},
+                            {"component": "td", "text": str(item.get("dest_dir", ""))},
+                            {"component": "td", "text": "成功" if ok else "失败"},
+                            {"component": "td", "text": str(item.get("detail", ""))},
+                        ],
+                    }
+                )
+            if not up_rows:
+                up_rows.append(
+                    {
+                        "component": "tr",
+                        "content": [
+                            {
+                                "component": "td",
+                                "props": {"colspan": 5, "class": "text-center"},
+                                "text": "暂无 MP 自动投递 CD2 记录",
+                            }
+                        ],
+                    }
+                )
+
+            cards.append(
+                {
+                    "component": "VTable",
+                    "props": {"hover": True, "density": "compact"},
+                    "content": [
+                        {
+                            "component": "thead",
+                            "content": [
+                                {
+                                    "component": "tr",
+                                    "content": [
+                                        {"component": "th", "text": "投递时间"},
+                                        {"component": "th", "text": "CD2源文件"},
+                                        {"component": "th", "text": "目标目录"},
+                                        {"component": "th", "text": "结果"},
+                                        {"component": "th", "text": "详情"},
+                                    ],
+                                }
+                            ],
+                        },
+                        {"component": "tbody", "content": up_rows},
+                    ],
+                }
+            )
 
         return [
             {
@@ -713,10 +931,14 @@ class CD2UploadNotify(_PluginBase):
         ]
 
     def stop_service(self) -> None:
-        """停止后台监控线程并释放资源。"""
+        """停止后台监控与自动上传线程并释放资源。"""
         with self._lock:
             monitor = self._monitor
+            uploader = self._uploader
             self._monitor = None
+            self._uploader = None
             self._enabled = False
+        if uploader is not None:
+            uploader.stop()
         if monitor is not None:
             monitor.stop()

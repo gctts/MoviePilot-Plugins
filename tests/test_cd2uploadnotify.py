@@ -12,13 +12,35 @@ from pathlib import Path
 from types import SimpleNamespace
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1] / "plugins.v3" / "cd2uploadnotify"
+# 构造轻量化虚拟包，避免在无 MoviePilot 宿主的本地环境触发 __init__.py 对 app.sdk 的导入
+_pkg = types.ModuleType("cd2uploadnotify")
+_pkg.__path__ = [str(PLUGIN_DIR)]
+sys.modules["cd2uploadnotify"] = _pkg
+
 _spec = importlib.util.spec_from_file_location(
-    "cd2uploadnotify_monitor", PLUGIN_DIR / "monitor.py"
+    "cd2uploadnotify.monitor", PLUGIN_DIR / "monitor.py"
 )
 assert _spec and _spec.loader
 _monitor_mod = importlib.util.module_from_spec(_spec)
-sys.modules["cd2uploadnotify_monitor"] = _monitor_mod
+sys.modules["cd2uploadnotify.monitor"] = _monitor_mod
 _spec.loader.exec_module(_monitor_mod)
+
+_up_spec = importlib.util.spec_from_file_location(
+    "cd2uploadnotify.uploader", PLUGIN_DIR / "uploader.py"
+)
+assert _up_spec and _up_spec.loader
+_uploader_mod = importlib.util.module_from_spec(_up_spec)
+sys.modules["cd2uploadnotify.uploader"] = _uploader_mod
+_up_spec.loader.exec_module(_uploader_mod)
+
+AutoUploadConfig = _uploader_mod.AutoUploadConfig
+CONFLICT_OVERWRITE = _uploader_mod.CONFLICT_OVERWRITE
+CONFLICT_SKIP = _uploader_mod.CONFLICT_SKIP
+CloudDriveCopyUploader = _uploader_mod.CloudDriveCopyUploader
+build_upload_job = _uploader_mod.build_upload_job
+extract_local_transfer_paths = _uploader_mod.extract_local_transfer_paths
+parse_extensions = _uploader_mod.parse_extensions
+parse_mapping_rules = _uploader_mod.parse_mapping_rules
 
 CloudDriveUploadMonitor = _monitor_mod.CloudDriveUploadMonitor
 FS_CHANGE_CREATE = _monitor_mod.FS_CHANGE_CREATE
@@ -522,6 +544,171 @@ class TestCloudDriveUploadMonitorIntegration(unittest.TestCase):
             self.assertIn("轮询", monitor.get_status()["mode"])
         finally:
             monitor.stop(timeout=2.0)
+
+
+class TestAutoUploadCopyUploader(unittest.TestCase):
+    def test_parse_mapping_rules_longest_prefix_and_preserve_structure(self) -> None:
+        rules = parse_mapping_rules(
+            "/Media/Emby|/Emby|/459T/Cloud-Media-SynC/通用\n"
+            "/Media/Emby/电影|/Emby/电影|/459T/Cloud-Media-SynC/待整理文件夹\n"
+            "/Media/Emby/电视剧|/Emby/电视剧|/459T/Cloud-Media-SynC/待整理文件夹\n"
+        )
+        self.assertEqual(len(rules), 3)
+        exts = parse_extensions("mp4, mkv, iso, avi, flac")
+
+        # 命中更长的 /Media/Emby/电影 规则并保留相对目录结构
+        job = build_upload_job(
+            "/Media/Emby/电影/华语电影/功夫 (2026) {tmdbid=1272405}/功夫.mkv",
+            rules,
+            exts,
+            preserve_structure=True,
+        )
+        assert job is not None
+        self.assertEqual(
+            job.cd2_source_path,
+            "/Emby/电影/华语电影/功夫 (2026) {tmdbid=1272405}/功夫.mkv",
+        )
+        self.assertEqual(
+            job.cd2_dest_dir,
+            "/459T/Cloud-Media-SynC/待整理文件夹/华语电影/功夫 (2026) {tmdbid=1272405}",
+        )
+
+        # 非白名单后缀（如 .nfo / .jpg）直接忽略
+        self.assertIsNone(
+            build_upload_job(
+                "/Media/Emby/电影/华语电影/功夫 (2026) {tmdbid=1272405}/功夫.nfo",
+                rules,
+                exts,
+            )
+        )
+
+    def test_extract_local_transfer_paths(self) -> None:
+        # 多文件本地整理
+        ev_local = {
+            "transferinfo": SimpleNamespace(
+                success=True,
+                target_diritem=SimpleNamespace(storage="local", path="/Media/Emby/电视剧/剧A"),
+                target_item=SimpleNamespace(storage="local", type="dir", path="/Media/Emby/电视剧/剧A"),
+                file_list_new=[
+                    "/Media/Emby/电视剧/剧A/Season 01/S01E01.mkv",
+                    "/Media/Emby/电视剧/剧A/Season 01/S01E02.mkv",
+                ],
+            )
+        }
+        self.assertEqual(len(extract_local_transfer_paths(ev_local)), 2)
+
+        # 云盘直接整理应跳过
+        ev_cloud = {
+            "transferinfo": SimpleNamespace(
+                success=True,
+                target_diritem=SimpleNamespace(storage="u115", path="/115/剧A"),
+                target_item=SimpleNamespace(storage="u115", type="file", path="/115/剧A/S01E01.mkv"),
+                file_list_new=["/115/剧A/S01E01.mkv"],
+            )
+        }
+        self.assertEqual(extract_local_transfer_paths(ev_cloud), [])
+
+        # 单文件整理无 file_list_new 时兜底取 target_item.path
+        ev_single = {
+            "transferinfo": SimpleNamespace(
+                success=True,
+                target_diritem=SimpleNamespace(storage="local", path="/Media/Emby/电影/片A"),
+                target_item=SimpleNamespace(storage="local", type="file", path="/Media/Emby/电影/片A/片A.mkv"),
+                file_list_new=[],
+            )
+        }
+        self.assertEqual(
+            extract_local_transfer_paths(ev_single),
+            ["/Media/Emby/电影/片A/片A.mkv"],
+        )
+
+    def test_copy_uploader_creates_subdirs_caches_and_deduplicates(self) -> None:
+        created_folders = []
+        copied_calls = []
+        records = []
+
+        class FakeCopyClient:
+            def __init__(self) -> None:
+                self.stub = SimpleNamespace()
+                self.jwt_token = "tok"
+
+            def create_folder(self, parent_path: str, folder_name: str):
+                created_folders.append((parent_path, folder_name))
+                return SimpleNamespace(result=SimpleNamespace(success=True, errorMessage=""))
+
+            def copy_file(self, paths, dest_path):
+                copied_calls.append((list(paths), dest_path))
+                return SimpleNamespace(success=True, errorMessage="")
+
+            def close(self) -> None:
+                pass
+
+        clock = FakeClock()
+        shared = FakeCopyClient()
+        rules = parse_mapping_rules(
+            "/Media/Emby/电视剧|/Emby/电视剧|/459T/Cloud-Media-SynC/待整理文件夹"
+        )
+        uploader = CloudDriveCopyUploader(
+            monitor_config=MonitorConfig(api_token="tok"),
+            upload_config=AutoUploadConfig(
+                enabled=True,
+                mappings=rules,
+                extensions=parse_extensions("mkv,mp4"),
+                conflict_policy="overwrite",
+                preserve_structure=True,
+                dedupe_window_seconds=30,
+            ),
+            logger=logging.getLogger("test_uploader"),
+            shared_client_getter=lambda: shared,
+            on_record=lambda r: records.append(r),
+            clock=clock,
+        )
+        uploader.start()
+        try:
+            count1 = uploader.enqueue_local_paths(
+                [
+                    "/Media/Emby/电视剧/国产剧/新聊斋 (2026)/Season 01/S01E01.mkv",
+                    "/Media/Emby/电视剧/国产剧/新聊斋 (2026)/Season 01/S01E01.nfo",
+                    "/Media/Emby/电视剧/国产剧/新聊斋 (2026)/Season 01/S01E02.mkv",
+                ]
+            )
+            self.assertEqual(count1, 2)
+            # 30 秒内重复投递同一文件应去重
+            count_dup = uploader.enqueue_local_paths(
+                ["/Media/Emby/电视剧/国产剧/新聊斋 (2026)/Season 01/S01E01.mkv"]
+            )
+            self.assertEqual(count_dup, 0)
+
+            deadline = time.time() + 3.0
+            while len(records) < 2 and time.time() < deadline:
+                time.sleep(0.05)
+
+            self.assertEqual(len(records), 2)
+            self.assertTrue(all(r["success"] for r in records))
+            # 同一剧集两集共享 3 级父目录，借助缓存只建 3 次而不是 6 次
+            self.assertEqual(
+                created_folders,
+                [
+                    ("/459T/Cloud-Media-SynC/待整理文件夹", "国产剧"),
+                    ("/459T/Cloud-Media-SynC/待整理文件夹/国产剧", "新聊斋 (2026)"),
+                    ("/459T/Cloud-Media-SynC/待整理文件夹/国产剧/新聊斋 (2026)", "Season 01"),
+                ],
+            )
+            self.assertEqual(
+                copied_calls,
+                [
+                    (
+                        ["/Emby/电视剧/国产剧/新聊斋 (2026)/Season 01/S01E01.mkv"],
+                        "/459T/Cloud-Media-SynC/待整理文件夹/国产剧/新聊斋 (2026)/Season 01",
+                    ),
+                    (
+                        ["/Emby/电视剧/国产剧/新聊斋 (2026)/Season 01/S01E02.mkv"],
+                        "/459T/Cloud-Media-SynC/待整理文件夹/国产剧/新聊斋 (2026)/Season 01",
+                    ),
+                ],
+            )
+        finally:
+            uploader.stop(timeout=2.0)
 
 
 if __name__ == "__main__":

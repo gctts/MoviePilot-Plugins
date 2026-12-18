@@ -1001,6 +1001,11 @@ class CloudDriveUploadMonitor:
                 self._logger.error(f"[CD2上传监控] 分发线程异常：{type(err).__name__}: {err}")
             self._stop_event.wait(1.0)
 
+    def get_shared_client(self) -> Any:
+        """返回当前活跃的 gRPC 客户端（若已连接），供同插件内安全复用。"""
+        with self._state_lock:
+            return self._active_client
+
     def get_status(self) -> Dict[str, Any]:
         """返回完整运行状态，供插件详情页渲染。"""
         with self._state_lock:
