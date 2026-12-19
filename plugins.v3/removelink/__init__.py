@@ -4,7 +4,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import List, Tuple, Dict, Any, Optional, Set
+from typing import List, Tuple, Dict, Any, Optional, Set, Callable
 
 from watchfiles import Change, watch
 from app.core.config import settings
@@ -423,36 +423,50 @@ class FileMonitorHandler:
         self.sync.handle_deleted(file_path)
 
 
-def updateState(monitor_dirs: List[str]) -> Tuple[Dict[str, Tuple[int, int]], set[str]]:
+def updateState(
+    monitor_dirs: List[str],
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Tuple[Dict[str, Tuple[int, int]], set[str]]:
     """
-    更新监控目录的文件列表
+    更新监控目录的文件列表（基于 os.scandir 迭代遍历，支持取消检查且无需长持锁）。
     """
     # 记录开始时间
     start_time = time.time()
-    state_set = {}
-    dir_state_set = set()
+    state_set: Dict[str, Tuple[int, int]] = {}
+    dir_state_set: set[str] = set()
     for mon_path in monitor_dirs:
         mon_path = mon_path.strip()
         if not mon_path:
             continue
-        for root, dirs, files in os.walk(mon_path):
-            dir_state_set.add(str(Path(root)))
-            for directory in dirs:
-                dir_state_set.add(str(Path(root) / directory))
-            for file in files:
-                file_obj = Path(root) / file
-                try:
-                    # 记录文件设备号+inode：inode 只在同一文件系统内唯一，
-                    # 跨卷（跨 btrfs 子卷/挂载点）可能出现相同 inode 号，必须连设备号一起比较
-                    stat_info = file_obj.stat()
-                except OSError:
-                    continue
-                state_set[str(file_obj)] = (stat_info.st_dev, stat_info.st_ino)
+        stack = [mon_path]
+        while stack:
+            if cancel_check and cancel_check():
+                logger.info("检测到插件重载/停止，中止旧的文件索引构建")
+                return state_set, dir_state_set
+            current = stack.pop()
+            dir_state_set.add(str(Path(current)))
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                dir_state_set.add(str(Path(entry.path)))
+                                stack.append(entry.path)
+                            else:
+                                stat_info = entry.stat(follow_symlinks=True)
+                                state_set[str(Path(entry.path))] = (
+                                    stat_info.st_dev,
+                                    stat_info.st_ino,
+                                )
+                        except OSError:
+                            continue
+            except OSError:
+                continue
     # 记录结束时间
     end_time = time.time()
     # 计算耗时
     elapsed_time = end_time - start_time
-    logger.info(f"更新文件列表完成，共计{len(state_set)}个文件，耗时：{elapsed_time}秒")
+    logger.info(f"更新文件列表完成，共计{len(state_set)}个文件，耗时：{elapsed_time:.2f}秒")
 
     return state_set, dir_state_set
 
@@ -465,7 +479,7 @@ class RemoveLink(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/Ombi_A.png"
     # 插件版本
-    plugin_version = "2.4.0"
+    plugin_version = "2.4.1"
     # 插件作者
     plugin_author = "gctts"
     # 作者主页
@@ -498,6 +512,9 @@ class RemoveLink(_PluginBase):
         self._observer = []
         self.state_set = {}
         self.dir_state_set = set()
+        self._lifecycle_lock = threading.Lock()
+        self._init_generation = 0
+        self._bootstrap_thread: Optional[threading.Thread] = None
 
     def init_plugin(self, config: dict = None):
         logger.info(f"Hello, RemoveLink! config {config}")
@@ -512,7 +529,7 @@ class RemoveLink(_PluginBase):
             self._delete_torrents = bool(config.get("delete_torrents"))
             self._delete_history = bool(config.get("delete_history"))
 
-        # 停止现有任务
+        # 停止现有任务并推进代际号，确保旧的后台初始化线程自动退出
         self.stop_service()
 
         if self._enabled:
@@ -521,23 +538,64 @@ class RemoveLink(_PluginBase):
             logger.info(f"监控目录：{monitor_dirs}")
             if not monitor_dirs:
                 return
-            for mon_path in monitor_dirs:
-                try:
-                    observer = WatchfilesObserver(timeout=10, force_polling=None)
+            with self._lifecycle_lock:
+                generation = self._init_generation
+            # 异步后台启动目录监控与构建文件索引，避免同步阻塞 MoviePilot 插件变更锁
+            self._bootstrap_thread = threading.Thread(
+                target=self._bootstrap_monitors,
+                args=(generation, monitor_dirs),
+                name=f"RemoveLinkBootstrap-{generation}",
+                daemon=True,
+            )
+            self._bootstrap_thread.start()
+            logger.info(f"已提交后台目录监控初始化（共 {len(monitor_dirs)} 个目录）")
+
+    def _bootstrap_monitors(self, generation: int, monitor_dirs: List[str]):
+        """
+        在后台线程中启动目录监控并构建文件 inode 索引。
+        """
+        def _is_cancelled() -> bool:
+            return self._init_generation != generation
+
+        with state_lock:
+            if _is_cancelled():
+                return
+            self.state_set = {}
+            self.dir_state_set = set()
+
+        for mon_path in monitor_dirs:
+            if _is_cancelled():
+                return
+            try:
+                observer = WatchfilesObserver(timeout=10, force_polling=None)
+                observer.schedule(
+                    FileMonitorHandler(mon_path, self), mon_path, recursive=True
+                )
+                observer.daemon = True
+                observer.start()
+                with self._lifecycle_lock:
+                    if _is_cancelled():
+                        observer.stop()
+                        return
                     self._observer.append(observer)
-                    observer.schedule(
-                        FileMonitorHandler(mon_path, self), mon_path, recursive=True
-                    )
-                    observer.daemon = True
-                    observer.start()
-                    logger.info(f"{mon_path} 的目录监控服务启动")
-                except Exception as e:
-                    err_msg = str(e)
-                    logger.error(f"{mon_path} 启动目录监控失败：{err_msg}")
+                logger.info(f"{mon_path} 的目录监控服务启动")
+            except Exception as e:
+                err_msg = str(e)
+                logger.error(f"{mon_path} 启动目录监控失败：{err_msg}")
+                if getattr(self, "systemmessage", None):
                     self.systemmessage.put(f"{mon_path} 启动目录监控失败：{err_msg}", title="清理硬链接")
-            # 更新监控集合
-            with state_lock:
-                self.state_set, self.dir_state_set = updateState(monitor_dirs)
+
+        # 扫描盘面时不持有 state_lock，避免阻塞实时事件；完成后再短持锁合并
+        new_state, new_dirs = updateState(monitor_dirs, cancel_check=_is_cancelled)
+        if _is_cancelled():
+            return
+        with state_lock:
+            if _is_cancelled():
+                return
+            merged_state = dict(new_state)
+            merged_state.update(self.state_set)
+            self.state_set = merged_state
+            self.dir_state_set = new_dirs | self.dir_state_set
 
     def __update_config(self):
         """
@@ -802,17 +860,19 @@ class RemoveLink(_PluginBase):
 
     def stop_service(self):
         """
-        退出插件
+        退出插件（推进代际号取消进行中的后台初始化，并对监控线程做有界等待避免卡死）。
         """
-        if self._observer:
-            for observer in self._observer:
-                try:
-                    observer.stop()
-                    observer.join()
-                except Exception as e:
-                    print(str(e))
-                    logger.error(f"停止目录监控失败：{str(e)}")
-        self._observer = []
+        with self._lifecycle_lock:
+            self._init_generation += 1
+            observers = list(self._observer)
+            self._observer = []
+        for observer in observers:
+            try:
+                observer.stop()
+                observer.join(timeout=2.0)
+            except Exception as e:
+                print(str(e))
+                logger.error(f"停止目录监控失败：{str(e)}")
 
     def _get_scrape_exts(self) -> Set[str]:
         """

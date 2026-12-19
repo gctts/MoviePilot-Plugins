@@ -100,12 +100,13 @@
     "name": "清理硬链接",
     "description": "监控目录内文件被删除时，同步删除监控目录内所有和它硬链接的文件，支持完整刮削/字幕清理与极空间 zfsv3 硬链接删除兼容。",
     "labels": "文件整理,硬链接",
-    "version": "2.4.0",
+    "version": "2.4.1",
     "icon": "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/Ombi_A.png",
     "author": "gctts",
     "level": 1,
-    "release": true,
+    "release": false,
     "history": {
+      "v2.4.1": "init_plugin 改为异步后台启动目录监控与构建索引（0.01 秒返回，彻底解决占用 MP 全局插件变更锁导致无法保存其他插件的问题）；改用 os.scandir 建索引且扫描期不占 state_lock；stop_service 改为有界等待与代际号取消；关闭 release 标志消除回退安装警告。",
       "v2.4.0": "基于官方 RemoveLink v2.3.3 适配 V3 仓库：新增极空间 zfsv3 硬链接删除残留兜底（unlinkat + 节点复检补删）；修复联动删除时刮削清理/删种事件/历史删除误传源路径而非硬链接路径的问题；扩展默认刮削文件后缀（含 clearlogo.png 等图片与常见字幕后缀，并支持自定义刮削后缀）；修复空目录向上清理时监控根目录 Path/str 比较失效问题。"
     },
     "system_version": ">=3.0.0"

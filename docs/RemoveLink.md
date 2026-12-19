@@ -1,10 +1,13 @@
 # 清理硬链接（RemoveLink）
 
-基于官方 `jxxghp/MoviePilot-Plugins` `RemoveLink v2.3.3`（提交 `d18d705`）适配 MoviePilot V3 的自用增强版（`v2.4.0`）。
+基于官方 `jxxghp/MoviePilot-Plugins` `RemoveLink v2.3.3`（提交 `d18d705`）适配 MoviePilot V3 的自用增强版（`v2.4.1`）。
 
 ## 相比官方原版的主要改动
 
-1. **兼容极空间 `zfsv3 (kufs)` 硬链接删除残留**
+1. **异步后台初始化，不阻塞 MoviePilot 插件锁（`v2.4.1`）**
+   - `init_plugin` 仅更新配置、停止旧监听并启动后台初始化线程，毫秒级返回，彻底解决大目录在 `zfsv3` 上初始化耗时数分钟导致“插件变更正忙”无法保存其他插件的问题；
+   - 文件索引扫描改用 `os.scandir` 且扫描期间不持有 `state_lock`，支持重载/停止时通过代际号立即中止旧扫描，并在 `stop_service` 中做 2 秒有界等待。
+2. **兼容极空间 `zfsv3 (kufs)` 硬链接删除残留**
    - 统一使用 `unlinkat(dir_fd, name)` 并在删除前对关联硬链接路径做 `lexists` 刷新 `kufs` 目录项缓存；
    - 删除后仅当**同一 `(st_dev, st_ino)` 仍在盘上且 `st_nlink == 1`** 时才安全补删，避免洗版覆盖或 qB 删种删文件后在 Emby 端残留 `nlink=1` 孤儿文件。
 2. **修复联动删除时清理目标路径传错的 Bug**

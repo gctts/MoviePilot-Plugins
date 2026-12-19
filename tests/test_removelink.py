@@ -277,6 +277,45 @@ class RemoveLinkTests(unittest.TestCase):
             self.assertFalse(p.exists())
             self.assertEqual(len(calls), 2)
 
+    def test_init_plugin_is_non_blocking_and_cancels_on_stop(self):
+        import threading
+        import time
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mon = root / "Download"
+            mon.mkdir()
+            (mon / "a.mkv").write_bytes(b"a")
+
+            started = threading.Event()
+            release = threading.Event()
+
+            def slow_update_state(dirs, cancel_check=None):
+                started.set()
+                release.wait(timeout=2.0)
+                if cancel_check and cancel_check():
+                    return {}, set()
+                return {str(mon / "a.mkv"): (1, 1)}, {str(mon)}
+
+            plugin = self.mod.RemoveLink()
+            with patch.object(self.mod, "updateState", side_effect=slow_update_state):
+                t0 = time.monotonic()
+                plugin.init_plugin({
+                    "enabled": True,
+                    "monitor_dirs": str(mon),
+                })
+                elapsed = time.monotonic() - t0
+                # init_plugin MUST return immediately without waiting for slow_update_state
+                self.assertLess(elapsed, 0.2)
+                self.assertTrue(started.wait(timeout=1.0))
+
+                # Calling stop_service cancels the in-flight bootstrap cleanly
+                plugin.stop_service()
+                release.set()
+                if plugin._bootstrap_thread:
+                    plugin._bootstrap_thread.join(timeout=1.0)
+                self.assertEqual(plugin.state_set, {})
+
 
 if __name__ == "__main__":
     unittest.main()
