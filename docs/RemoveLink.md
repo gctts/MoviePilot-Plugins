@@ -1,11 +1,12 @@
 # 清理硬链接（RemoveLink）
 
-基于官方 `jxxghp/MoviePilot-Plugins` `RemoveLink v2.3.3`（提交 `d18d705`）适配 MoviePilot V3 的自用增强版（`v2.4.1`）。
+基于官方 `jxxghp/MoviePilot-Plugins` `RemoveLink v2.3.3`（提交 `d18d705`）适配 MoviePilot V3 的自用增强版（`v2.4.2`）。
 
 ## 相比官方原版的主要改动
 
-1. **异步后台初始化，不阻塞 MoviePilot 插件锁（`v2.4.1`）**
-   - `init_plugin` 仅更新配置、停止旧监听并启动后台初始化线程，毫秒级返回，彻底解决大目录在 `zfsv3` 上初始化耗时数分钟导致“插件变更正忙”无法保存其他插件的问题；
+1. **切换 `watchdog` 监听 + 异步后台初始化（`v2.4.1`–`v2.4.2`）**
+   - 监听层由 `watchfiles` 改为 `watchdog`（原生 `Observer` 释放 Python GIL，不再在重启或重载时假死卡住 WebUI、健康检查和定时任务；遇 inotify 上限时自动回退 `PollingObserver`）；
+   - `init_plugin` 毫秒级返回并由后台线程建索引，彻底解决“插件变更正忙”无法保存其他插件的问题；
    - 文件索引扫描改用 `os.scandir` 且扫描期间不持有 `state_lock`，支持重载/停止时通过代际号立即中止旧扫描，并在 `stop_service` 中做 2 秒有界等待。
 2. **兼容极空间 `zfsv3 (kufs)` 硬链接删除残留**
    - 统一使用 `unlinkat(dir_fd, name)` 并在删除前对关联硬链接路径做 `lexists` 刷新 `kufs` 目录项缓存；

@@ -14,10 +14,38 @@ from unittest.mock import patch
 
 def _load_removelink_module():
     """Load plugins.v3/removelink/__init__.py with lightweight MoviePilot stubs."""
-    # Stub watchfiles
-    watchfiles_mod = types.ModuleType("watchfiles")
-    watchfiles_mod.Change = types.SimpleNamespace(added=1, modified=2, deleted=3)
-    watchfiles_mod.watch = lambda *a, **kw: iter(())
+    # Stub watchdog
+    watchdog_mod = types.ModuleType("watchdog")
+    watchdog_events = types.ModuleType("watchdog.events")
+
+    class _FakeHandler:
+        pass
+
+    watchdog_events.FileSystemEventHandler = _FakeHandler
+    watchdog_observers = types.ModuleType("watchdog.observers")
+    watchdog_polling = types.ModuleType("watchdog.observers.polling")
+
+    class _FakeObserver:
+        def __init__(self, *args, **kwargs):
+            self.daemon = False
+            self.started = False
+            self.stopped = False
+            self.scheduled = []
+
+        def schedule(self, handler, path, recursive=True):
+            self.scheduled.append((handler, path, recursive))
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.stopped = True
+
+        def join(self, timeout=None):
+            pass
+
+    watchdog_observers.Observer = _FakeObserver
+    watchdog_polling.PollingObserver = _FakeObserver
 
     # Stub app.*
     app_mod = types.ModuleType("app")
@@ -77,7 +105,10 @@ def _load_removelink_module():
     )
 
     stubs = {
-        "watchfiles": watchfiles_mod,
+        "watchdog": watchdog_mod,
+        "watchdog.events": watchdog_events,
+        "watchdog.observers": watchdog_observers,
+        "watchdog.observers.polling": watchdog_polling,
         "app": app_mod,
         "app.core": app_core,
         "app.core.config": app_core_config,
@@ -315,6 +346,94 @@ class RemoveLinkTests(unittest.TestCase):
                 if plugin._bootstrap_thread:
                     plugin._bootstrap_thread.join(timeout=1.0)
                 self.assertEqual(plugin.state_set, {})
+
+    def test_on_moved_handles_qb_tmp_rename_and_dir_rename(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mon = root / "Download"
+            show_old = mon / "OldDir"
+            show_new = mon / "NewDir"
+            show_old.mkdir(parents=True)
+            f_mkv = show_old / "ep01.mkv"
+            f_mkv.write_bytes(b"video")
+
+            plugin = self._make_plugin([mon])
+            handler = self.mod.FileMonitorHandler(str(mon), plugin)
+
+            # 1) .!qB -> .mkv should register inode without triggering delete
+            ev_done = types.SimpleNamespace(
+                is_directory=False,
+                src_path=str(show_old / "ep01.mkv.!qB"),
+                dest_path=str(f_mkv),
+            )
+            handler.on_moved(ev_done)
+            self.assertIn(str(f_mkv), plugin.state_set)
+
+            # 2) Directory rename should remap state_set & dir_state_set
+            plugin.dir_state_set.add(str(show_old))
+            ev_dir = types.SimpleNamespace(
+                is_directory=True,
+                src_path=str(show_old),
+                dest_path=str(show_new),
+            )
+            handler.on_moved(ev_dir)
+            self.assertNotIn(str(show_old), plugin.dir_state_set)
+            self.assertIn(str(show_new), plugin.dir_state_set)
+            self.assertIn(str(show_new / "ep01.mkv"), plugin.state_set)
+            self.assertEqual(self.events, [])
+
+            # 3) .mkv -> .mkv.!qB should pop old key and NOT trigger delete linkage
+            ev_recheck = types.SimpleNamespace(
+                is_directory=False,
+                src_path=str(show_new / "ep01.mkv"),
+                dest_path=str(show_new / "ep01.mkv.!qB"),
+            )
+            handler.on_moved(ev_recheck)
+            self.assertNotIn(str(show_new / "ep01.mkv"), plugin.state_set)
+            self.assertEqual(self.events, [])
+
+    def test_watchdog_observer_falls_back_to_polling_on_inotify_error(self):
+        with TemporaryDirectory() as tmp:
+            mon = Path(tmp)
+
+            class _FailingObserver:
+                daemon = False
+
+                def schedule(self, *a, **kw):
+                    pass
+
+                def start(self):
+                    raise OSError("inotify watch limit reached")
+
+                def stop(self):
+                    pass
+
+                def join(self, timeout=None):
+                    pass
+
+            created_polling = []
+
+            class _FakePolling:
+                def __init__(self, timeout=10):
+                    self.timeout = timeout
+                    self.daemon = False
+                    self.started = False
+                    created_polling.append(self)
+
+                def schedule(self, *a, **kw):
+                    pass
+
+                def start(self):
+                    self.started = True
+
+            with patch.object(self.mod, "Observer", _FailingObserver), patch.object(
+                self.mod, "PollingObserver", _FakePolling
+            ):
+                obs = self.mod._create_watchdog_observer(object(), str(mon), poll_timeout=7)
+            self.assertEqual(len(created_polling), 1)
+            self.assertIs(obs, created_polling[0])
+            self.assertTrue(obs.started)
+            self.assertEqual(obs.timeout, 7)
 
 
 if __name__ == "__main__":
