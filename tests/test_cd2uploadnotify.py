@@ -72,9 +72,11 @@ STATUS_CANCELLED = _monitor_mod.STATUS_CANCELLED
 STATUS_ERROR = _monitor_mod.STATUS_ERROR
 STATUS_FINISH = _monitor_mod.STATUS_FINISH
 STATUS_INQUEUE = _monitor_mod.STATUS_INQUEUE
+STATUS_PREPROCESSING = _monitor_mod.STATUS_PREPROCESSING
 STATUS_SKIPPED = _monitor_mod.STATUS_SKIPPED
 STATUS_TRANSFER = _monitor_mod.STATUS_TRANSFER
 UploadDebounceTracker = _monitor_mod.UploadDebounceTracker
+classify_upload_transfer_mode = _monitor_mod.classify_upload_transfer_mode
 clean_api_token = _monitor_mod.clean_api_token
 classify_upload_status = _monitor_mod.classify_upload_status
 normalize_cloud_path = _monitor_mod.normalize_cloud_path
@@ -489,22 +491,27 @@ class TestCloudDriveUploadMonitorIntegration(unittest.TestCase):
         )
         monitor._active_client = SharedClient()
 
-        # 连续 3 次对账活跃数都是 2：仅第 1 次打 INFO，后 2 次降级 DEBUG
+        # 连续 3 次对账活跃数都是 2：仅第 1 次打活跃对账 INFO，后 2 次降级 DEBUG
         self.assertFalse(monitor._verify_queue_idle(reason="active_recheck"))
         self.assertFalse(monitor._verify_queue_idle(reason="active_recheck"))
         self.assertFalse(monitor._verify_queue_idle(reason="active_recheck"))
-        self.assertEqual(len(info_logs), 1)
+        recheck_infos = [m for m in info_logs if "活跃上传对账" in m]
+        self.assertEqual(len(recheck_infos), 1)
         self.assertEqual(len(debug_logs), 2)
 
-        # 活跃数降为 1 时再次打 1 条 INFO
+        # 活跃数降为 1 时再次打 1 条活跃对账 INFO（同时产出 big2 的上传结果日志）
         active_items.pop()
         self.assertFalse(monitor._verify_queue_idle(reason="active_recheck"))
-        self.assertEqual(len(info_logs), 2)
+        recheck_infos = [m for m in info_logs if "活跃上传对账" in m]
+        self.assertEqual(len(recheck_infos), 2)
 
         # 队列清空时打 1 条归档完成 INFO
         active_items.clear()
         self.assertTrue(monitor._verify_queue_idle(reason="active_recheck"))
-        self.assertEqual(len(info_logs), 3)
+        recheck_infos = [m for m in info_logs if "活跃上传对账" in m]
+        self.assertEqual(len(recheck_infos), 3)
+        outcome_infos = [m for m in info_logs if "上传结果：" in m]
+        self.assertEqual(len(outcome_infos), 2)
 
     def test_fallback_to_polling_when_push_permission_denied(self) -> None:
         triggered = []
@@ -1124,6 +1131,79 @@ class TestEmbyCloudVersionCheck(unittest.TestCase):
             self.assertEqual(uploader.get_status()["skipped_count"], 1)
         finally:
             uploader.stop(timeout=2.0)
+
+
+    def test_upload_outcome_distinguishes_rapid_vs_traffic_vs_error(self) -> None:
+        clock = FakeClock()
+        tracker = UploadDebounceTracker(
+            watch_dirs=["/459T/Cloud-Media-SynC/待整理文件夹"],
+            debounce_seconds=10,
+            clock=clock,
+        )
+
+        # 1. Preprocessing 直接 Finish → 秒传成功
+        tracker.handle_upload_info(
+            "rapid1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/剧A/S01E01.mkv",
+            STATUS_PREPROCESSING,
+            status_text="Preprocessing",
+            size=1_800_000_000,
+        )
+        clock.advance(2.0)
+        tracker.handle_upload_info(
+            "rapid1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/剧A/S01E01.mkv",
+            STATUS_FINISH,
+            status_text="Finish",
+            size=1_800_000_000,
+        )
+
+        # 2. Transfer 持续 40 秒且有分片字节增长 → 流量上传
+        tracker.handle_upload_info(
+            "traffic1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/剧A/S01E02.mkv",
+            STATUS_TRANSFER,
+            status_text="Transfer",
+            size=2_000_000_000,
+            transferred_bytes=200_000_000,
+        )
+        clock.advance(20.0)
+        tracker.handle_upload_info(
+            "traffic1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/剧A/S01E02.mkv",
+            STATUS_TRANSFER,
+            status_text="Transfer",
+            size=2_000_000_000,
+            transferred_bytes=1_200_000_000,
+        )
+        clock.advance(20.0)
+        tracker.handle_upload_info(
+            "traffic1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/剧A/S01E02.mkv",
+            STATUS_FINISH,
+            status_text="Finish",
+            size=2_000_000_000,
+            transferred_bytes=2_000_000_000,
+        )
+
+        # 3. 报错 → 上传失败（带错误信息）
+        tracker.handle_upload_info(
+            "err1",
+            "/459T/Cloud-Media-SynC/待整理文件夹/剧A/S01E03.mkv",
+            STATUS_ERROR,
+            status_text="FatalError",
+            size=1_300_000_000,
+            error_message="Reqwest timeout",
+        )
+
+        outcomes = tracker.pop_outcomes()
+        self.assertEqual(len(outcomes), 3)
+        self.assertEqual(outcomes[0].status, "秒传成功")
+        self.assertIn("115秒传", outcomes[0].detail)
+        self.assertEqual(outcomes[1].status, "流量上传")
+        self.assertIn("耗时 40.0s", outcomes[1].detail)
+        self.assertEqual(outcomes[2].status, "上传失败")
+        self.assertIn("Reqwest timeout", outcomes[2].detail)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import PurePosixPath
 from threading import RLock
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,6 +23,8 @@ from .monitor import (
     BatchPayload,
     CloudDriveUploadMonitor,
     MonitorConfig,
+    UploadTaskOutcome,
+    normalize_cloud_path,
     parse_watch_dirs,
 )
 from .uploader import (
@@ -51,13 +54,13 @@ class CD2UploadNotify(_PluginBase):
     """监控 MP 整理硬链接自动触发 CloudDrive2 原生秒传/上传，并在上传完成静默防抖后通知 CMS。"""
 
     # 插件名称
-    plugin_name = "CD2上传通知CMS"
+    plugin_name = "洗版上传云盘"
     # 插件描述
-    plugin_desc = "支持 MP 整理硬链接完成后自动投递 CloudDrive2 原生上传（优先秒传，失败走流量），上传完成静默防抖后自动通知 CMS 执行自动整理与增量同步。"
+    plugin_desc = "MP 整理硬链接后按 Emby Cloud 洗版去重自动投递 CloudDrive2 上传（区分秒传成功/流量上传），上传完成智能静默防抖后通知 CMS 自动整理与增量同步。"
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png"
     # 插件版本
-    plugin_version = "1.3.0"
+    plugin_version = "1.4.0"
     # 插件作者
     plugin_author = "gctts"
     # 作者主页
@@ -174,6 +177,7 @@ class CD2UploadNotify(_PluginBase):
                 config=monitor_cfg,
                 on_trigger=self._notify_cms,
                 logger=logger,
+                on_task_outcome=self._update_upload_history_outcome,
             )
             uploader = CloudDriveCopyUploader(
                 monitor_config=monitor_cfg,
@@ -389,14 +393,73 @@ class CD2UploadNotify(_PluginBase):
 
     def _append_upload_history(self, record: Dict[str, Any]) -> None:
         """持久化最近 N 条 MP 整理自动投递 CD2 记录。"""
-        try:
-            history = self.get_data("upload_history") or []
-            if not isinstance(history, list):
-                history = []
-            history.insert(0, record)
-            self.save_data("upload_history", history[: self._MAX_HISTORY])
-        except Exception as err:
-            logger.warning(f"[CD2自动上传] 保存投递历史失败：{type(err).__name__}")
+        with self._lock:
+            try:
+                history = self.get_data("upload_history") or []
+                if not isinstance(history, list):
+                    history = []
+                history.insert(0, record)
+                self.save_data("upload_history", history[: self._MAX_HISTORY])
+            except Exception as err:
+                logger.warning(f"[CD2自动上传] 保存投递历史失败：{type(err).__name__}")
+
+    def _update_upload_history_outcome(self, outcome: UploadTaskOutcome) -> None:
+        """收到 CD2 上传终态后，自动将对应记录更新为「秒传成功 / 流量上传 / 上传失败」等。"""
+        target_norm = normalize_cloud_path(outcome.dest_path)
+        if not target_norm:
+            return
+        target_posix = PurePosixPath(target_norm)
+        target_dir = str(target_posix.parent)
+        target_name = target_posix.name
+        is_ok = outcome.status in ("秒传成功", "流量上传", "CD2跳过")
+
+        with self._lock:
+            try:
+                history = self.get_data("upload_history") or []
+                if not isinstance(history, list):
+                    history = []
+
+                updated = False
+                for entry in history:
+                    if not isinstance(entry, dict):
+                        continue
+                    cur_status = str(entry.get("status") or "")
+                    # 仅回填尚在等待中的投递记录（不覆盖已跳过或已完成的历史）
+                    if cur_status not in ("", "已投递", "成功"):
+                        continue
+                    entry_dest_file = normalize_cloud_path(str(entry.get("dest_file") or ""))
+                    if entry_dest_file and entry_dest_file == target_norm:
+                        matched = True
+                    else:
+                        entry_dir = normalize_cloud_path(str(entry.get("dest_dir") or ""))
+                        entry_src_name = PurePosixPath(
+                            str(entry.get("source") or "").replace("\\", "/")
+                        ).name
+                        matched = (entry_dir == target_dir and entry_src_name == target_name)
+
+                    if matched:
+                        entry["status"] = outcome.status
+                        entry["success"] = is_ok
+                        entry["detail"] = outcome.detail
+                        updated = True
+                        break
+
+                if not updated:
+                    history.insert(
+                        0,
+                        {
+                            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "source": target_name,
+                            "dest_dir": target_dir,
+                            "dest_file": target_norm,
+                            "success": is_ok,
+                            "status": outcome.status,
+                            "detail": outcome.detail,
+                        },
+                    )
+                self.save_data("upload_history", history[: self._MAX_HISTORY])
+            except Exception as err:
+                logger.warning(f"[CD2上传监控] 更新上传结果历史失败：{type(err).__name__}")
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """拼装插件配置表单与默认值。"""

@@ -804,6 +804,9 @@ class CloudDriveCopyUploader:
             raise RuntimeError(f"CD2 CopyFile 返回失败: {err_msg}")
 
     def _process_job(self, job: UploadJob) -> None:
+        dest_file = _join_cloud_path(
+            job.cd2_dest_dir, PurePosixPath(job.cd2_source_path).name
+        )
         # 1. 上传前检查 Emby Cloud 库版本（若已有更高/同等版本则直接跳过，不调 CD2 CopyFile）
         emby_note = ""
         if self._emby_checker is not None:
@@ -823,6 +826,7 @@ class CloudDriveCopyUploader:
                         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         "source": job.cd2_source_path,
                         "dest_dir": job.cd2_dest_dir,
+                        "dest_file": dest_file,
                         "success": True,
                         "status": "已跳过",
                         "detail": decision.reason,
@@ -857,7 +861,7 @@ class CloudDriveCopyUploader:
             try:
                 self._submit_copy_with_client(shared_client, job)
                 ok = True
-                detail = f"已投递 CD2 CopyFile（优先秒传，不支持时自动走流量上传）{emby_note}"
+                detail = f"已投递 CD2 队列，等待上传结果…{emby_note}"
             except Exception as err:
                 if is_permission_denied_error(err):
                     detail = f"权限不足：{err}"
@@ -872,7 +876,7 @@ class CloudDriveCopyUploader:
                 temp_client = self._client_factory(self._monitor_config)
                 self._submit_copy_with_client(temp_client, job)
                 ok = True
-                detail = f"已投递 CD2 CopyFile（优先秒传，不支持时自动走流量上传）{emby_note}"
+                detail = f"已投递 CD2 队列，等待上传结果…{emby_note}"
             except Exception as err:
                 detail = f"{type(err).__name__}: {err}"
             finally:
@@ -886,8 +890,9 @@ class CloudDriveCopyUploader:
             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "source": job.cd2_source_path,
             "dest_dir": job.cd2_dest_dir,
+            "dest_file": dest_file,
             "success": ok,
-            "status": "成功" if ok else "失败",
+            "status": "已投递" if ok else "投递失败",
             "detail": detail,
         }
         with self._lock:

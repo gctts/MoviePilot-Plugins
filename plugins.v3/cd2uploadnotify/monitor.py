@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from threading import Event, RLock, Thread
 from time import monotonic
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:
     from grpc import RpcError, StatusCode
@@ -278,6 +279,83 @@ class BatchPayload:
     triggered_at: str
 
 
+@dataclass(frozen=True)
+class UploadTaskOutcome:
+    """单个上传任务在 CloudDrive2 结束后的最终结果（区分秒传/流量上传/失败/跳过）。"""
+
+    dest_path: str
+    status: str  # "秒传成功" | "流量上传" | "上传失败" | "CD2跳过" | "已取消"
+    size: int = 0
+    transfer_seconds: float = 0.0
+    detail: str = ""
+
+
+def format_bytes(size_bytes: int) -> str:
+    """将字节数格式化为易读大小（KB/MB/GB）。"""
+    size = float(max(0, int(size_bytes or 0)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024.0 or unit == "TB":
+            return f"{size:.2f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024.0
+    return f"{size:.2f} TB"
+
+
+def classify_upload_transfer_mode(
+    *,
+    size: int,
+    saw_transfer: bool,
+    transfer_seconds: float,
+    partial_progress_count: int,
+) -> Tuple[str, str]:
+    """
+    根据上传过程特征区分「秒传成功」与「流量上传」。
+
+    - 未进入 Transfer 阶段直接完成 → 秒传成功；
+    - 进入了 Transfer 但持续极短（大文件 >=20MB 在 3 秒内完成且无持续分片进度，或小文件 <=1.5s 无部分字节进度）→ 秒传成功；
+    - 经过实质分片传输或传输耗时明显 → 流量上传（并附平均速率）。
+    """
+    size_text = format_bytes(size) if size > 0 else ""
+    secs = max(0.0, float(transfer_seconds))
+
+    is_rapid = False
+    if not saw_transfer:
+        is_rapid = True
+    elif partial_progress_count == 0 and (
+        (size >= 20 * 1024 * 1024 and secs <= 3.0) or secs <= 1.5
+    ):
+        is_rapid = True
+    elif size >= 200 * 1024 * 1024 and secs <= 2.5:
+        # 200MB 以上文件 2.5 秒内完成（> 80 MB/s），几乎必为秒传
+        is_rapid = True
+
+    if is_rapid:
+        parts = [p for p in [size_text, "115秒传"] if p]
+        if secs > 0:
+            parts.append(f"耗时 {secs:.1f}s")
+        return "秒传成功", " · ".join(parts)
+
+    parts = [p for p in [size_text, "流量上传"] if p]
+    if secs > 0:
+        parts.append(f"耗时 {secs:.1f}s")
+        if size > 0:
+            speed = size / secs
+            parts.append(f"{format_bytes(int(speed))}/s")
+    return "流量上传", " · ".join(parts)
+
+
+@dataclass
+class _UploadTrace:
+    """内部追踪单个活跃上传任务的字节进度与传输耗时。"""
+
+    dest_path: str
+    first_seen_ts: float
+    size: int = 0
+    saw_transfer: bool = False
+    transfer_started_ts: Optional[float] = None
+    max_partial_bytes: int = 0
+    partial_progress_count: int = 0
+
+
 class UploadDebounceTracker:
     """
     上传完成批次聚合与防抖状态机（纯内存、线程安全、便于单元测试）。
@@ -318,12 +396,125 @@ class UploadDebounceTracker:
 
         self._active_tasks: Dict[str, str] = {}
         self._completed_files: Dict[str, str] = {}
+        self._task_traces: Dict[str, _UploadTrace] = {}
+        self._emitted_outcomes: Deque[UploadTaskOutcome] = deque(maxlen=200)
         self._batch_multi_episode: bool = False
         self._batch_multi_reason: str = ""
         self._last_activity_ts: float = 0.0
         self._next_retry_ts: float = 0.0
         self._retry_count: int = 0
         self._dispatching: bool = False
+
+    def pop_outcomes(self) -> List[UploadTaskOutcome]:
+        """取出待回填的上传任务终态结果列表。"""
+        with self._lock:
+            items = list(self._emitted_outcomes)
+            self._emitted_outcomes.clear()
+            return items
+
+    def _update_trace(
+        self,
+        task_key: str,
+        norm_path: str,
+        *,
+        size: int,
+        transferred_bytes: int,
+        is_transfer_phase: bool,
+        now: float,
+    ) -> _UploadTrace:
+        trace = self._task_traces.get(task_key)
+        if trace is None:
+            trace = _UploadTrace(dest_path=norm_path, first_seen_ts=now, size=max(0, size))
+            self._task_traces[task_key] = trace
+        else:
+            if norm_path:
+                trace.dest_path = norm_path
+            if size > trace.size:
+                trace.size = size
+        if is_transfer_phase:
+            if not trace.saw_transfer:
+                trace.saw_transfer = True
+                trace.transfer_started_ts = now
+            if 0 < transferred_bytes < trace.size:
+                if transferred_bytes > trace.max_partial_bytes:
+                    trace.max_partial_bytes = transferred_bytes
+                    trace.partial_progress_count += 1
+        return trace
+
+    def _record_finish_outcome(
+        self,
+        task_key: str,
+        norm_path: str,
+        *,
+        size: int = 0,
+        now: float,
+    ) -> None:
+        trace = self._task_traces.pop(task_key, None)
+        final_size = max(size, trace.size if trace else 0)
+        saw_transfer = trace.saw_transfer if trace else False
+        transfer_secs = (
+            max(0.0, now - trace.transfer_started_ts)
+            if (trace and trace.transfer_started_ts is not None)
+            else 0.0
+        )
+        partial_cnt = trace.partial_progress_count if trace else 0
+        status_label, detail = classify_upload_transfer_mode(
+            size=final_size,
+            saw_transfer=saw_transfer,
+            transfer_seconds=transfer_secs,
+            partial_progress_count=partial_cnt,
+        )
+        self._emitted_outcomes.append(
+            UploadTaskOutcome(
+                dest_path=norm_path,
+                status=status_label,
+                size=final_size,
+                transfer_seconds=round(transfer_secs, 2),
+                detail=detail,
+            )
+        )
+
+    def _record_failed_outcome(
+        self,
+        task_key: str,
+        norm_path: str,
+        *,
+        status_enum: Any,
+        status_text: Any,
+        error_message: str,
+        size: int = 0,
+    ) -> None:
+        trace = self._task_traces.pop(task_key, None)
+        final_size = max(size, trace.size if trace else 0)
+        text = str(status_text or "").strip().lower()
+        try:
+            code = int(status_enum)
+        except (TypeError, ValueError):
+            code = -1
+
+        if code == STATUS_CANCELLED or text in ("cancelled", "canceled", "已取消"):
+            label = "已取消"
+            detail = error_message or "CD2 上传任务已取消"
+        elif code in (STATUS_SKIPPED, STATUS_IGNORED) or text in (
+            "skipped",
+            "ignored",
+            "已跳过",
+            "已忽略",
+        ):
+            label = "CD2跳过"
+            detail = error_message or "CD2 已跳过（目标已存在或被规则忽略）"
+        else:
+            label = "上传失败"
+            detail = f"CD2上传失败：{error_message}" if error_message else "CD2上传失败"
+
+        self._emitted_outcomes.append(
+            UploadTaskOutcome(
+                dest_path=norm_path,
+                status=label,
+                size=final_size,
+                detail=detail,
+            )
+        )
 
     def _auto_upgrade_multi_if_needed(self) -> None:
         """若本批次累计出现 >= 2 个不同目标文件，自动升级为多集长静默模式。"""
@@ -372,6 +563,9 @@ class UploadDebounceTracker:
         status_enum: Any,
         status_text: Any = "",
         operator_type: Any = 0,
+        size: int = 0,
+        transferred_bytes: int = 0,
+        error_message: str = "",
     ) -> Optional[str]:
         """处理单条 UploadFileInfo 变更，返回处理动作名（active/finish/failed/None）。"""
         norm_path = normalize_cloud_path(dest_path)
@@ -381,10 +575,36 @@ class UploadDebounceTracker:
         task_key = str(key or norm_path)
         state = classify_upload_status(status_enum, status_text)
         now = self._clock()
+        try:
+            int_size = int(size or 0)
+            int_transferred = int(transferred_bytes or 0)
+        except (TypeError, ValueError):
+            int_size, int_transferred = 0, 0
+
+        text_low = str(status_text or "").strip().lower()
+        try:
+            code_num = int(status_enum)
+        except (TypeError, ValueError):
+            code_num = -1
+        is_transfer_phase = code_num == STATUS_TRANSFER or text_low in (
+            "transfer",
+            "transferring",
+            "uploading",
+            "传输中",
+            "上传中",
+        )
 
         with self._lock:
             if state == "active":
                 self._active_tasks[task_key] = norm_path
+                self._update_trace(
+                    task_key,
+                    norm_path,
+                    size=int_size,
+                    transferred_bytes=int_transferred,
+                    is_transfer_phase=is_transfer_phase,
+                    now=now,
+                )
                 self._auto_upgrade_multi_if_needed()
                 self._last_activity_ts = now
                 self._next_retry_ts = 0.0
@@ -392,6 +612,9 @@ class UploadDebounceTracker:
             if state == "finish":
                 self._active_tasks.pop(task_key, None)
                 self._completed_files[task_key] = norm_path
+                self._record_finish_outcome(
+                    task_key, norm_path, size=int_size, now=now
+                )
                 self._auto_upgrade_multi_if_needed()
                 self._last_activity_ts = now
                 self._next_retry_ts = 0.0
@@ -399,6 +622,14 @@ class UploadDebounceTracker:
                 return "finish"
             if state == "failed":
                 self._active_tasks.pop(task_key, None)
+                self._record_failed_outcome(
+                    task_key,
+                    norm_path,
+                    status_enum=status_enum,
+                    status_text=status_text,
+                    error_message=str(error_message or "").strip(),
+                    size=int_size,
+                )
                 if self._completed_files:
                     self._last_activity_ts = now
                 return "failed"
@@ -416,6 +647,7 @@ class UploadDebounceTracker:
             if self._active_tasks:
                 for key, path in list(self._active_tasks.items()):
                     self._completed_files[key] = path
+                    self._record_finish_outcome(key, path, now=now)
                     promoted += 1
                 self._active_tasks.clear()
                 self._last_activity_ts = now
@@ -469,8 +701,9 @@ class UploadDebounceTracker:
         """
         now = self._clock()
         seen_active: Dict[str, str] = {}
-        seen_finish: Dict[str, str] = {}
-        seen_failed: set[str] = set()
+        seen_active_meta: Dict[str, Tuple[int, int, bool]] = {}
+        seen_finish: Dict[str, Tuple[str, int]] = {}
+        seen_failed: Dict[str, Tuple[str, Any, Any, str, int]] = {}
 
         for item in upload_files:
             dest_path = normalize_cloud_path(getattr(item, "destPath", "") or "")
@@ -478,32 +711,76 @@ class UploadDebounceTracker:
             if not self._matches_upload_item(dest_path, operator_type):
                 continue
             key = str(getattr(item, "key", "") or dest_path)
-            state = classify_upload_status(
-                getattr(item, "statusEnum", 0),
-                getattr(item, "status", ""),
-            )
+            s_enum = getattr(item, "statusEnum", 0)
+            s_text = getattr(item, "status", "")
+            state = classify_upload_status(s_enum, s_text)
+            try:
+                sz = int(getattr(item, "size", 0) or 0)
+                tr = int(getattr(item, "transferedBytes", 0) or 0)
+            except (TypeError, ValueError):
+                sz, tr = 0, 0
+
             if state == "active":
                 seen_active[key] = dest_path
+                t_low = str(s_text or "").strip().lower()
+                is_tr = (int(s_enum) == STATUS_TRANSFER if str(s_enum).isdigit() else False) or t_low in (
+                    "transfer",
+                    "transferring",
+                    "uploading",
+                    "传输中",
+                    "上传中",
+                )
+                seen_active_meta[key] = (sz, tr, is_tr)
             elif state == "finish":
-                seen_finish[key] = dest_path
+                seen_finish[key] = (dest_path, sz)
             elif state == "failed":
-                seen_failed.add(key)
+                seen_failed[key] = (
+                    dest_path,
+                    s_enum,
+                    s_text,
+                    str(getattr(item, "errorMessage", "") or "").strip(),
+                    sz,
+                )
 
         promoted = 0
         with self._lock:
             prev_active = dict(self._active_tasks)
             self._active_tasks = dict(seen_active)
 
+            for key, path in seen_active.items():
+                sz, tr, is_tr = seen_active_meta[key]
+                self._update_trace(
+                    key,
+                    path,
+                    size=sz,
+                    transferred_bytes=tr,
+                    is_transfer_phase=is_tr,
+                    now=now,
+                )
+
             # 之前活跃、如今既不在活跃态也不在失败态的任务，视作已传完离队
             for old_key, old_path in prev_active.items():
                 if old_key not in seen_active and old_key not in seen_failed:
                     self._completed_files[old_key] = old_path
+                    self._record_finish_outcome(old_key, old_path, now=now)
                     promoted += 1
 
-            for key, path in seen_finish.items():
+            for key, (path, sz) in seen_finish.items():
                 if key not in self._completed_files:
                     self._completed_files[key] = path
+                    self._record_finish_outcome(key, path, size=sz, now=now)
                     promoted += 1
+
+            for key, (path, s_enum, s_text, err_msg, sz) in seen_failed.items():
+                if key in prev_active or key in self._task_traces:
+                    self._record_failed_outcome(
+                        key,
+                        path,
+                        status_enum=s_enum,
+                        status_text=s_text,
+                        error_message=err_msg,
+                        size=sz,
+                    )
 
             if seen_active or promoted > 0:
                 self._auto_upgrade_multi_if_needed()
@@ -617,9 +894,11 @@ class CloudDriveUploadMonitor:
         on_trigger: Callable[[BatchPayload], bool],
         logger: Any,
         client_factory: Optional[Callable[[MonitorConfig], Any]] = None,
+        on_task_outcome: Optional[Callable[[UploadTaskOutcome], None]] = None,
     ) -> None:
         self._config = config
         self._on_trigger = on_trigger
+        self._on_task_outcome = on_task_outcome
         self._logger = logger
         self._client_factory = client_factory or self._default_create_client
 
@@ -832,6 +1111,23 @@ class CloudDriveUploadMonitor:
             except Exception:
                 pass
 
+    def _flush_outcomes(self) -> None:
+        """将新产生的单文件上传终态（秒传成功/流量上传/失败）回调给上层记录。"""
+        outcomes = self._tracker.pop_outcomes()
+        if not outcomes:
+            return
+        for outcome in outcomes:
+            self._logger.info(
+                f"[CD2上传监控] 上传结果：{outcome.status} ｜ {outcome.dest_path} ｜ {outcome.detail}"
+            )
+            if callable(self._on_task_outcome):
+                try:
+                    self._on_task_outcome(outcome)
+                except Exception as err:
+                    self._logger.warning(
+                        f"[CD2上传监控] 回填上传结果异常：{type(err).__name__}"
+                    )
+
     def _consume_push_message(self, msg: Any) -> None:
         mtype = int(getattr(msg, "messageType", -1))
         if mtype == PUSH_TYPE_UPLOADER_COUNT:
@@ -846,9 +1142,12 @@ class CloudDriveUploadMonitor:
                     status_enum=getattr(item, "statusEnum", 0),
                     status_text=getattr(item, "status", ""),
                     operator_type=getattr(item, "operatorType", 0),
+                    size=getattr(item, "size", 0),
+                    transferred_bytes=getattr(item, "transferedBytes", 0),
+                    error_message=getattr(item, "errorMessage", ""),
                 )
                 if action == "finish":
-                    self._logger.info(
+                    self._logger.debug(
                         f"[CD2上传监控] 捕获上传完成：{getattr(item, 'destPath', '')}"
                     )
                 elif action == "active":
@@ -861,6 +1160,7 @@ class CloudDriveUploadMonitor:
                     self._logger.info(
                         f"[CD2上传监控] CD2 上传队列已清空，归档 {promoted} 个已结束任务进入防抖倒计时"
                     )
+            self._flush_outcomes()
         elif mtype == PUSH_TYPE_FILE_SYSTEM_CHANGE:
             fs = getattr(msg, "fileSystemChange", None)
             if fs is None:
@@ -916,6 +1216,7 @@ class CloudDriveUploadMonitor:
             res = client.get_upload_file_list(get_all=True)
             files = getattr(res, "uploadFiles", None) or []
             diff = self._tracker.reconcile_upload_snapshot(files)
+            self._flush_outcomes()
             if diff["promoted"] > 0:
                 self._logger.info(
                     f"[CD2上传监控] 轮询捕获 {diff['promoted']} 个上传完成文件，当前活跃：{diff['active']}"
@@ -1007,6 +1308,7 @@ class CloudDriveUploadMonitor:
         try:
             files = self._query_upload_files()
             diff = self._tracker.reconcile_upload_snapshot(files)
+            self._flush_outcomes()
             active = diff["active"]
             promoted = diff["promoted"]
 
