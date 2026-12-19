@@ -58,6 +58,13 @@ class UploadJob:
     rel_parent: str
     cd2_dest_dir: str
     created_at: str
+    media_type: str = ""
+    tmdb_id: Optional[int] = None
+    season: Optional[int] = None
+    episode: Optional[int] = None
+    meta_pix: str = ""
+    meta_effect: str = ""
+    meta_team: str = ""
 
 
 @dataclass
@@ -148,6 +155,7 @@ def build_upload_job(
     rules: Sequence[PathMappingRule],
     extensions: Set[str],
     preserve_structure: bool = True,
+    media_context: Optional[Dict[str, Any]] = None,
 ) -> Optional[UploadJob]:
     """根据映射规则与后缀白名单，将 MP 本地文件路径转换为 CD2 CopyFile 任务。"""
     norm_local = normalize_cloud_path(local_file_path)
@@ -184,6 +192,7 @@ def build_upload_job(
         else matched_rule.cd2_dest_prefix
     )
 
+    ctx = media_context or {}
     return UploadJob(
         local_path=norm_local,
         cd2_source_path=cd2_source_path,
@@ -191,6 +200,13 @@ def build_upload_job(
         rel_parent=rel_parent if preserve_structure else "",
         cd2_dest_dir=cd2_dest_dir,
         created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        media_type=str(ctx.get("media_type") or ""),
+        tmdb_id=ctx.get("tmdb_id"),
+        season=ctx.get("season"),
+        episode=ctx.get("episode"),
+        meta_pix=str(ctx.get("meta_pix") or ""),
+        meta_effect=str(ctx.get("meta_effect") or ""),
+        meta_team=str(ctx.get("meta_team") or ""),
     )
 
 
@@ -555,6 +571,52 @@ def classify_transfer_batch(
     return False, ""
 
 
+def extract_transfer_media_context(
+    event_data: Any, single_file: bool = True
+) -> Dict[str, Any]:
+    """从 TransferComplete 事件提取用于 Emby Cloud 版本比对的元数据上下文。"""
+    mediainfo = _field(event_data, "mediainfo")
+    meta = _field(event_data, "meta")
+
+    mtype = _normalize_media_type(_field(mediainfo, "type"))
+    if mtype == "unknown" and meta is not None:
+        mtype = _normalize_media_type(_field(meta, "type"))
+
+    raw_tmdb = _field(mediainfo, "tmdb_id")
+    tmdb_id: Optional[int] = None
+    if raw_tmdb is not None:
+        try:
+            tmdb_id = int(raw_tmdb)
+        except (TypeError, ValueError):
+            tmdb_id = None
+
+    season: Optional[int] = None
+    episode: Optional[int] = None
+    if single_file and meta is not None:
+        raw_s = _field(meta, "begin_season")
+        raw_e = _field(meta, "begin_episode")
+        try:
+            if raw_s is not None:
+                season = int(raw_s)
+        except (TypeError, ValueError):
+            pass
+        try:
+            if raw_e is not None:
+                episode = int(raw_e)
+        except (TypeError, ValueError):
+            pass
+
+    return {
+        "media_type": "" if mtype == "unknown" else mtype,
+        "tmdb_id": tmdb_id,
+        "season": season,
+        "episode": episode,
+        "meta_pix": str(_field(meta, "resource_pix") or ""),
+        "meta_effect": str(_field(meta, "resource_effect") or ""),
+        "meta_team": str(_field(meta, "resource_team") or ""),
+    }
+
+
 class CloudDriveCopyUploader:
     """后台单线程串行执行 CD2 原生 CopyFile，避免阻塞 MP 事件总线。"""
 
@@ -568,6 +630,7 @@ class CloudDriveCopyUploader:
         logger: Any,
         client_factory: Optional[Callable[[MonitorConfig], Any]] = None,
         shared_client_getter: Optional[Callable[[], Any]] = None,
+        emby_checker: Any = None,
         on_record: Optional[Callable[[Dict[str, Any]], None]] = None,
         clock: Callable[[], float] = monotonic,
     ) -> None:
@@ -576,6 +639,7 @@ class CloudDriveCopyUploader:
         self._logger = logger
         self._client_factory = client_factory or self._default_create_client
         self._shared_client_getter = shared_client_getter
+        self._emby_checker = emby_checker
         self._on_record = on_record
         self._clock = clock
 
@@ -587,6 +651,7 @@ class CloudDriveCopyUploader:
         self._ensured_dirs: Dict[str, float] = {}
         self._records: Deque[Dict[str, Any]] = deque(maxlen=self._MAX_RECORDS)
         self._submitted_count: int = 0
+        self._skipped_count: int = 0
         self._failed_count: int = 0
 
     @staticmethod
@@ -639,7 +704,11 @@ class CloudDriveCopyUploader:
             worker.join(timeout=timeout)
         self._worker = None
 
-    def enqueue_local_paths(self, local_paths: Sequence[str]) -> int:
+    def enqueue_local_paths(
+        self,
+        local_paths: Sequence[str],
+        media_context: Optional[Dict[str, Any]] = None,
+    ) -> int:
         """过滤并投递一批 MP 本地文件路径到异步 CopyFile 队列，返回实际入队数量。"""
         if not self._upload_config.enabled or not self._upload_config.mappings:
             return 0
@@ -664,6 +733,7 @@ class CloudDriveCopyUploader:
                     rules=self._upload_config.mappings,
                     extensions=self._upload_config.extensions,
                     preserve_structure=self._upload_config.preserve_structure,
+                    media_context=media_context,
                 )
                 if job is None:
                     continue
@@ -734,6 +804,49 @@ class CloudDriveCopyUploader:
             raise RuntimeError(f"CD2 CopyFile 返回失败: {err_msg}")
 
     def _process_job(self, job: UploadJob) -> None:
+        # 1. 上传前检查 Emby Cloud 库版本（若已有更高/同等版本则直接跳过，不调 CD2 CopyFile）
+        emby_note = ""
+        if self._emby_checker is not None:
+            try:
+                decision = self._emby_checker.check_should_upload(
+                    local_path=job.local_path,
+                    media_type=job.media_type,
+                    tmdb_id=job.tmdb_id,
+                    season=job.season,
+                    episode=job.episode,
+                    meta_pix=job.meta_pix,
+                    meta_effect=job.meta_effect,
+                    meta_team=job.meta_team,
+                )
+                if not decision.should_upload:
+                    record = {
+                        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "source": job.cd2_source_path,
+                        "dest_dir": job.cd2_dest_dir,
+                        "success": True,
+                        "status": "已跳过",
+                        "detail": decision.reason,
+                    }
+                    with self._lock:
+                        self._records.appendleft(record)
+                        self._skipped_count += 1
+                    self._logger.info(
+                        f"[CD2自动上传] 跳过上传：{job.cd2_source_path} | {decision.reason}"
+                    )
+                    if callable(self._on_record):
+                        try:
+                            self._on_record(record)
+                        except Exception:
+                            pass
+                    return
+                if decision.cloud_best_summary:
+                    emby_note = f"（{decision.reason}）"
+            except Exception as err:
+                self._logger.warning(
+                    f"[CD2自动上传] Emby 版本比对异常，默认放行上传：{type(err).__name__}"
+                )
+
+        # 2. 投递给 CloudDrive2 原生 CopyFile
         shared_client = (
             self._shared_client_getter() if callable(self._shared_client_getter) else None
         )
@@ -744,7 +857,7 @@ class CloudDriveCopyUploader:
             try:
                 self._submit_copy_with_client(shared_client, job)
                 ok = True
-                detail = "已投递 CD2 CopyFile（优先秒传，不支持时自动走流量上传）"
+                detail = f"已投递 CD2 CopyFile（优先秒传，不支持时自动走流量上传）{emby_note}"
             except Exception as err:
                 if is_permission_denied_error(err):
                     detail = f"权限不足：{err}"
@@ -759,7 +872,7 @@ class CloudDriveCopyUploader:
                 temp_client = self._client_factory(self._monitor_config)
                 self._submit_copy_with_client(temp_client, job)
                 ok = True
-                detail = "已投递 CD2 CopyFile（优先秒传，不支持时自动走流量上传）"
+                detail = f"已投递 CD2 CopyFile（优先秒传，不支持时自动走流量上传）{emby_note}"
             except Exception as err:
                 detail = f"{type(err).__name__}: {err}"
             finally:
@@ -774,6 +887,7 @@ class CloudDriveCopyUploader:
             "source": job.cd2_source_path,
             "dest_dir": job.cd2_dest_dir,
             "success": ok,
+            "status": "成功" if ok else "失败",
             "detail": detail,
         }
         with self._lock:
@@ -785,7 +899,7 @@ class CloudDriveCopyUploader:
 
         if ok:
             self._logger.info(
-                f"[CD2自动上传] 投递成功：{job.cd2_source_path} → {job.cd2_dest_dir}"
+                f"[CD2自动上传] 投递成功：{job.cd2_source_path} → {job.cd2_dest_dir}{emby_note}"
             )
         else:
             self._logger.error(
@@ -817,8 +931,13 @@ class CloudDriveCopyUploader:
                 "enabled": self._upload_config.enabled,
                 "rules_count": len(self._upload_config.mappings),
                 "conflict_policy": self._upload_config.conflict_policy,
+                "emby_check_enabled": bool(
+                    self._emby_checker is not None
+                    and getattr(getattr(self._emby_checker, "_config", None), "enabled", False)
+                ),
                 "queue_size": self._queue.qsize(),
                 "submitted_count": self._submitted_count,
+                "skipped_count": self._skipped_count,
                 "failed_count": self._failed_count,
                 "recent": list(self._records)[:10],
             }

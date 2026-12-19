@@ -25,6 +25,21 @@ _monitor_mod = importlib.util.module_from_spec(_spec)
 sys.modules["cd2uploadnotify.monitor"] = _monitor_mod
 _spec.loader.exec_module(_monitor_mod)
 
+_emby_spec = importlib.util.spec_from_file_location(
+    "cd2uploadnotify.emby_check", PLUGIN_DIR / "emby_check.py"
+)
+assert _emby_spec and _emby_spec.loader
+_emby_mod = importlib.util.module_from_spec(_emby_spec)
+sys.modules["cd2uploadnotify.emby_check"] = _emby_mod
+_emby_spec.loader.exec_module(_emby_mod)
+
+DEFAULT_PREFERRED_TEAMS = _emby_mod.DEFAULT_PREFERRED_TEAMS
+EmbyCheckConfig = _emby_mod.EmbyCheckConfig
+EmbyCloudChecker = _emby_mod.EmbyCloudChecker
+parse_preferred_teams = _emby_mod.parse_preferred_teams
+parse_version_spec = _emby_mod.parse_version_spec
+score_version_spec = _emby_mod.score_version_spec
+
 _up_spec = importlib.util.spec_from_file_location(
     "cd2uploadnotify.uploader", PLUGIN_DIR / "uploader.py"
 )
@@ -890,6 +905,225 @@ class TestAdaptiveDebounceAndDownloadClassification(unittest.TestCase):
                 str(g1), extensions=exts, min_video_bytes=100
             )
             self.assertFalse(ok_generic)
+
+
+class TestEmbyCloudVersionCheck(unittest.TestCase):
+    TEAMS = parse_preferred_teams(DEFAULT_PREFERRED_TEAMS)
+
+    def test_tidy_yaml_priority_ordering(self) -> None:
+        samples_movie_desc = [
+            "Movie.2026.2160p.UHD.BluRay.Remux.DV.HEVC-WiKi.mkv",
+            "Movie.2026.2160p.UHD.BluRay.Remux.DV.HEVC-NoGroup.mkv",
+            "Movie.2026.2160p.UHD.BluRay.Remux.HDR.HEVC-CHD.mkv",
+            "Movie.2026.2160p.UHD.BluRay.Remux.HEVC-MTeam.mkv",
+            "Movie.2026.2160p.UHD.BluRay.DV.x265-CMCT.mkv",
+            "Movie.2026.2160p.UHD.BluRay.HDR.x265-HDSky.mkv",
+            "Movie.2026.2160p.WEB-DL.DV.H265-CHDWEB.mkv",
+            "Movie.2026.2160p.WEB-DL.DV.H265-Random.mkv",
+            "Movie.2026.2160p.WEB-DL.HDR.H265-HHWEB.mkv",
+            "Movie.2026.2160p.WEB-DL.H265-HHWEB.mkv",
+            "Movie.2026.1080p.BluRay.Remux.AVC-WiKi.mkv",
+            "Movie.2026.1080p.BluRay.x264-CMCT.mkv",
+            "Movie.2026.1080p.WEB-DL.H264-HHWEB.mkv",
+        ]
+        scores = [
+            score_version_spec(
+                parse_version_spec(name, preferred_teams=self.TEAMS),
+                media_type="movie",
+            )
+            for name in samples_movie_desc
+        ]
+        # 严格单调递减，与 CMS-9526 tidy.yaml 一字不差
+        for i in range(len(scores) - 1):
+            self.assertGreater(
+                scores[i],
+                scores[i + 1],
+                f"Expected {samples_movie_desc[i]}({scores[i]}) > {samples_movie_desc[i+1]}({scores[i+1]})",
+            )
+
+        # 剧集 1080p 落入兜底 0 分，4K WEB-DL 严格高于 1080p
+        tv_4k = score_version_spec(
+            parse_version_spec("Show.S01E01.2160p.WEB-DL.H265-OurTV.mkv", preferred_teams=self.TEAMS),
+            media_type="tv",
+        )
+        tv_1080 = score_version_spec(
+            parse_version_spec("Show.S01E01.1080p.BluRay.Remux-WiKi.mkv", preferred_teams=self.TEAMS),
+            media_type="tv",
+        )
+        self.assertGreater(tv_4k, tv_1080)
+        self.assertEqual(tv_1080, 0)
+
+    def test_emby_movie_and_episode_skip_or_upgrade(self) -> None:
+        calls = []
+
+        def fake_http(url, params, timeout):
+            calls.append(params.get("IncludeItemTypes"))
+            itype = params.get("IncludeItemTypes")
+            if itype == "Movie":
+                return {
+                    "Items": [
+                        # Local 库有 4K Remux，但必须被路径前缀 /Cloud 忽略！
+                        {
+                            "Id": "local-1",
+                            "Path": "/local/Emby/电影/华语电影/功夫 (2026)/功夫.2160p.BluRay.Remux.DV-WiKi.mkv",
+                            "MediaSources": [],
+                        },
+                        # Cloud 库有 4K WEB-DL DV [CHDWEB]
+                        {
+                            "Id": "cloud-1",
+                            "Path": "/Cloud/电影/华语电影/功夫 (2026) {tmdb=1272405}/功夫.2026.2160p.NF.WEB-DL.DV.H265-CHDWEB.strm",
+                            "MediaSources": [],
+                        },
+                    ]
+                }
+            if itype == "Series":
+                return {
+                    "Items": [
+                        {"Id": "s-cloud", "Path": "/Cloud/电视剧/国产剧/新聊斋 (2026) {tmdb=284200}"},
+                        {"Id": "s-local", "Path": "/local/Emby/电视剧/国产剧/新聊斋 (2026) {tmdbid=284200}"},
+                    ]
+                }
+            if itype == "Episode":
+                return {
+                    "Items": [
+                        {
+                            "Id": "ep-3",
+                            "ParentIndexNumber": 1,
+                            "IndexNumber": 3,
+                            "Path": "/Cloud/电视剧/国产剧/新聊斋 (2026) {tmdb=284200}/Season 01/新聊斋.2026.S01E03.2160p.WEB-DL.HDR.H265-Random.strm",
+                            "MediaSources": [],
+                        }
+                    ]
+                }
+            return {"Items": []}
+
+        checker = EmbyCloudChecker(
+            EmbyCheckConfig(
+                enabled=True,
+                host="http://10.10.10.40:8096",
+                api_key="testkey",
+                cloud_path_prefixes=["/Cloud"],
+                skip_equal=True,
+                preferred_teams=self.TEAMS,
+            ),
+            logger=logging.getLogger("test_emby"),
+            http_get_json=fake_http,
+        )
+
+        # 电影：本地是 4K WEB-DL HDR（低于 Cloud 的 4K WEB-DL DV [CHDWEB]）→ 跳过上传
+        d_skip = checker.check_should_upload(
+            local_path="/Media/Emby/电影/华语电影/功夫 (2026) {tmdbid=1272405}/功夫.2026.2160p.WEB-DL.HDR-HHWEB.mkv",
+            media_type="movie",
+            tmdb_id=1272405,
+        )
+        self.assertFalse(d_skip.should_upload)
+        self.assertIn("Cloud", d_skip.reason)
+
+        # 电影：本地是同级 4K WEB-DL DV [HHWEB]（同分 450）→ skip_equal=True 时跳过
+        d_equal = checker.check_should_upload(
+            local_path="/Media/Emby/电影/华语电影/功夫 (2026) {tmdbid=1272405}/功夫.2026.2160p.WEB-DL.DV-HHWEB.mkv",
+            media_type="movie",
+            tmdb_id=1272405,
+        )
+        self.assertFalse(d_equal.should_upload)
+
+        # 电影：本地是 4K BluRay DV（高于 Cloud 的 4K WEB-DL DV，且忽略 Local 库的 Remux）→ 放行上传洗版！
+        d_upgrade = checker.check_should_upload(
+            local_path="/Media/Emby/电影/华语电影/功夫 (2026) {tmdbid=1272405}/功夫.2026.2160p.BluRay.DV-CMCT.mkv",
+            media_type="movie",
+            tmdb_id=1272405,
+        )
+        self.assertTrue(d_upgrade.should_upload)
+        self.assertIn("洗版", d_upgrade.reason)
+
+        # 剧集：Cloud S01E03 是 HDR-Random(420)，本地是 DV-UBWEB(450) → 放行上传洗版！
+        d_tv_up = checker.check_should_upload(
+            local_path="/Media/Emby/电视剧/国产剧/新聊斋 (2026) {tmdbid=284200}/Season 01/新聊斋 S01E03 2160p.WEB-DL DoVi.H265-UBWEB.mkv",
+            media_type="tv",
+            tmdb_id=284200,
+        )
+        self.assertTrue(d_tv_up.should_upload)
+
+        # 剧集：Cloud 尚无 S01E08 → 放行上传，且复用缓存不再重复请求 Emby！
+        prev_calls = len(calls)
+        d_tv_new = checker.check_should_upload(
+            local_path="/Media/Emby/电视剧/国产剧/新聊斋 (2026) {tmdbid=284200}/Season 01/新聊斋 S01E08 2160p.WEB-DL.mkv",
+            media_type="tv",
+            tmdb_id=284200,
+        )
+        self.assertTrue(d_tv_new.should_upload)
+        self.assertEqual(len(calls), prev_calls)
+
+    def test_uploader_skips_copyfile_when_emby_cloud_is_better(self) -> None:
+        copied = []
+        records = []
+
+        class FakeCopyClient:
+            def __init__(self) -> None:
+                self.stub = SimpleNamespace()
+                self.jwt_token = "tok"
+
+            def create_folder(self, parent_path: str, folder_name: str):
+                return SimpleNamespace(result=SimpleNamespace(success=True, errorMessage=""))
+
+            def copy_file(self, paths, dest_path):
+                copied.append((list(paths), dest_path))
+                return SimpleNamespace(success=True, errorMessage="")
+
+            def close(self) -> None:
+                pass
+
+        def fake_http(url, params, timeout):
+            return {
+                "Items": [
+                    {
+                        "Id": "m1",
+                        "Path": "/Cloud/电影/华语电影/功夫 (2026) {tmdb=1272405}/功夫.2026.2160p.BluRay.Remux.DV-WiKi.strm",
+                        "MediaSources": [],
+                    }
+                ]
+            }
+
+        checker = EmbyCloudChecker(
+            EmbyCheckConfig(
+                enabled=True,
+                host="http://10.10.10.40:8096",
+                api_key="k",
+                cloud_path_prefixes=["/Cloud"],
+                preferred_teams=self.TEAMS,
+            ),
+            logger=logging.getLogger("test_emby_up"),
+            http_get_json=fake_http,
+        )
+        uploader = CloudDriveCopyUploader(
+            monitor_config=MonitorConfig(api_token="tok"),
+            upload_config=AutoUploadConfig(
+                enabled=True,
+                mappings=parse_mapping_rules(
+                    "/Media/Emby/电影|/Emby/电影|/459T/Cloud-Media-SynC/待整理文件夹"
+                ),
+                extensions=parse_extensions("mkv"),
+            ),
+            logger=logging.getLogger("test_up"),
+            shared_client_getter=lambda: FakeCopyClient(),
+            emby_checker=checker,
+            on_record=lambda r: records.append(r),
+        )
+        uploader.start()
+        try:
+            uploader.enqueue_local_paths(
+                ["/Media/Emby/电影/华语电影/功夫 (2026) {tmdbid=1272405}/功夫.2026.2160p.WEB-DL.DV-CHDWEB.mkv"],
+                media_context={"media_type": "movie", "tmdb_id": 1272405},
+            )
+            deadline = time.time() + 3.0
+            while not records and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["status"], "已跳过")
+            self.assertEqual(copied, [])
+            self.assertEqual(uploader.get_status()["skipped_count"], 1)
+        finally:
+            uploader.stop(timeout=2.0)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,12 @@ from app.sdk.logging import logger
 from app.sdk.network import RequestUtils
 from app.sdk.plugin import _PluginBase
 
+from .emby_check import (
+    DEFAULT_PREFERRED_TEAMS,
+    EmbyCheckConfig,
+    EmbyCloudChecker,
+    parse_preferred_teams,
+)
 from .monitor import (
     BatchPayload,
     CloudDriveUploadMonitor,
@@ -26,6 +32,7 @@ from .uploader import (
     DownloadBatchHintCache,
     classify_transfer_batch,
     extract_local_transfer_paths,
+    extract_transfer_media_context,
     parse_extensions,
     parse_mapping_rules,
 )
@@ -50,7 +57,7 @@ class CD2UploadNotify(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png"
     # 插件版本
-    plugin_version = "1.2.0"
+    plugin_version = "1.3.0"
     # 插件作者
     plugin_author = "gctts"
     # 作者主页
@@ -147,6 +154,22 @@ class CD2UploadNotify(_PluginBase):
                 except Exception as err:
                     logger.warning(f"[CD2上传监控] 重置一次性开关失败：{type(err).__name__}")
 
+            emby_cfg = EmbyCheckConfig(
+                enabled=bool(cfg.get("emby_check_enabled", False)),
+                host=str(cfg.get("emby_host") or "http://10.10.10.40:8096").strip(),
+                api_key=str(cfg.get("emby_api_key") or "").strip(),
+                cloud_path_prefixes=parse_watch_dirs(
+                    cfg.get("emby_cloud_dirs") or "/Cloud"
+                ),
+                skip_equal=bool(cfg.get("emby_skip_equal", True)),
+                preferred_teams=parse_preferred_teams(
+                    cfg.get("preferred_teams")
+                    if cfg.get("preferred_teams") is not None
+                    else DEFAULT_PREFERRED_TEAMS
+                ),
+            )
+            emby_checker = EmbyCloudChecker(config=emby_cfg, logger=logger)
+
             monitor = CloudDriveUploadMonitor(
                 config=monitor_cfg,
                 on_trigger=self._notify_cms,
@@ -157,6 +180,7 @@ class CD2UploadNotify(_PluginBase):
                 upload_config=upload_cfg,
                 logger=logger,
                 shared_client_getter=monitor.get_shared_client,
+                emby_checker=emby_checker,
                 on_record=self._append_upload_history,
             )
             self._monitor = monitor
@@ -243,7 +267,10 @@ class CD2UploadNotify(_PluginBase):
                 monitor.mark_batch_multi_episode(reason)
 
         if uploader is not None:
-            uploader.enqueue_local_paths(local_paths)
+            media_ctx = extract_transfer_media_context(
+                event.event_data, single_file=(len(local_paths) == 1)
+            )
+            uploader.enqueue_local_paths(local_paths, media_context=media_ctx)
 
     def get_state(self) -> bool:
         """返回插件启用状态。"""
@@ -589,6 +616,105 @@ class CD2UploadNotify(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "emby_check_enabled",
+                                            "label": "上传前检查 Emby Cloud 库洗版去重（对齐 CMS tidy.yaml）",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "emby_skip_equal",
+                                            "label": "Cloud 与本地同级版本也跳过上传",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "emby_host",
+                                            "label": "Emby 地址",
+                                            "placeholder": "http://10.10.10.40:8096",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "emby_api_key",
+                                            "label": "Emby API Key",
+                                            "type": "password",
+                                            "placeholder": "Emby 后台 → API 密钥",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "emby_cloud_dirs",
+                                            "label": "Emby Cloud 库路径前缀",
+                                            "placeholder": "/Cloud",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {
+                                        "component": "VTextarea",
+                                        "props": {
+                                            "model": "preferred_teams",
+                                            "label": "优质制作组白名单（同规格内加分，逗号分隔，默认对齐 CMS tidy.yaml）",
+                                            "rows": 2,
+                                            "placeholder": DEFAULT_PREFERRED_TEAMS,
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12},
                                 "content": [
                                     {
@@ -781,6 +907,12 @@ class CD2UploadNotify(_PluginBase):
             "copy_conflict_policy": "skip",
             "upload_extensions": DEFAULT_UPLOAD_EXTENSIONS,
             "upload_mappings": DEFAULT_UPLOAD_MAPPINGS,
+            "emby_check_enabled": False,
+            "emby_skip_equal": True,
+            "emby_host": "http://10.10.10.40:8096",
+            "emby_api_key": "",
+            "emby_cloud_dirs": "/Cloud",
+            "preferred_teams": DEFAULT_PREFERRED_TEAMS,
             "watch_dirs": "/459T/Cloud-Media-SynC/待整理文件夹",
             "debounce_seconds": 10,
             "multi_debounce_seconds": 120,
@@ -846,6 +978,7 @@ class CD2UploadNotify(_PluginBase):
 
         if upload_status:
             up_enabled = bool(upload_status.get("enabled"))
+            emby_on = bool(upload_status.get("emby_check_enabled"))
             cards.append(
                 {
                     "component": "VAlert",
@@ -857,9 +990,10 @@ class CD2UploadNotify(_PluginBase):
                             f"MP整理自动上传：{'已启用' if up_enabled else '未启用'}"
                             f" ｜ 映射规则：{upload_status.get('rules_count', 0)} 条"
                             f" ｜ 冲突策略：{upload_status.get('conflict_policy', 'skip')}"
+                            f" ｜ Emby Cloud洗版去重：{'已启用' if emby_on else '未启用'}"
                             f" ｜ 待投递队列：{upload_status.get('queue_size', 0)}"
-                            f" ｜ 本次已投递：{upload_status.get('submitted_count', 0)}"
-                            f"（失败 {upload_status.get('failed_count', 0)}）"
+                            f" ｜ 已投递：{upload_status.get('submitted_count', 0)}"
+                            f"（跳过 {upload_status.get('skipped_count', 0)}，失败 {upload_status.get('failed_count', 0)}）"
                         ),
                     },
                 }
@@ -940,6 +1074,7 @@ class CD2UploadNotify(_PluginBase):
             up_rows = []
             for item in upload_history[:15]:
                 ok = bool(item.get("success"))
+                status_text = str(item.get("status") or ("成功" if ok else "失败"))
                 up_rows.append(
                     {
                         "component": "tr",
@@ -947,7 +1082,7 @@ class CD2UploadNotify(_PluginBase):
                             {"component": "td", "text": str(item.get("time", ""))},
                             {"component": "td", "text": str(item.get("source", ""))},
                             {"component": "td", "text": str(item.get("dest_dir", ""))},
-                            {"component": "td", "text": "成功" if ok else "失败"},
+                            {"component": "td", "text": status_text},
                             {"component": "td", "text": str(item.get("detail", ""))},
                         ],
                     }
