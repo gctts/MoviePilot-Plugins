@@ -32,11 +32,13 @@ CONFLICT_POLICY_MAP: Dict[str, int] = {
     "skip": CONFLICT_SKIP,
 }
 
-DEFAULT_UPLOAD_EXTENSIONS = "mp4,mkv,iso,avi,flac"
+DEFAULT_UPLOAD_EXTENSIONS = "mp4,mkv,iso,avi,wmv,rmvb,flac,ts"
 DEFAULT_UPLOAD_MAPPINGS = (
     "/Media/Emby/电影|/Emby/电影|/459T/Cloud-Media-SynC/待整理文件夹\n"
     "/Media/Emby/电视剧|/Emby/电视剧|/459T/Cloud-Media-SynC/待整理文件夹"
 )
+# 蓝光/DVD 原盘文件夹目录段（不上传至云盘；单文件 .iso 及独立 .ts/.m2ts 不受影响）
+DISC_STRUCTURE_DIR_NAMES = frozenset({"bdmv", "certificate", "video_ts"})
 
 
 @dataclass(frozen=True)
@@ -150,6 +152,27 @@ def _join_cloud_path(base: str, rel: str) -> str:
     return f"{base_norm}/{rel_clean}"
 
 
+def is_disc_structure_path(path: str) -> bool:
+    """
+    判断路径是否位于蓝光/DVD 原盘文件夹结构内（如 BDMV / CERTIFICATE / VIDEO_TS）。
+
+    仅按完整目录段名匹配（忽略大小写），避免误伤文件名中带有 `BDMV` 字样的单文件（如 `xxx.BDMV.Remux.mkv`）
+    以及单文件 `.iso`、独立 `.ts`/`.m2ts`。
+    """
+    norm = normalize_cloud_path(path)
+    if not norm or norm == "/":
+        return False
+    posix = PurePosixPath(norm)
+    # 检查所有上级目录段；若路径本身就是原盘目录名（无后缀）同样拦截
+    dir_parts = posix.parent.parts
+    for part in dir_parts:
+        if part.lower() in DISC_STRUCTURE_DIR_NAMES:
+            return True
+    if not posix.suffix and posix.name.lower() in DISC_STRUCTURE_DIR_NAMES:
+        return True
+    return False
+
+
 def build_upload_job(
     local_file_path: str,
     rules: Sequence[PathMappingRule],
@@ -157,9 +180,13 @@ def build_upload_job(
     preserve_structure: bool = True,
     media_context: Optional[Dict[str, Any]] = None,
 ) -> Optional[UploadJob]:
-    """根据映射规则与后缀白名单，将 MP 本地文件路径转换为 CD2 CopyFile 任务。"""
+    """根据映射规则、原盘目录硬拦截与后缀白名单，将 MP 本地文件路径转换为 CD2 CopyFile 任务。"""
     norm_local = normalize_cloud_path(local_file_path)
     if not norm_local or norm_local == "/":
+        return None
+
+    # 硬拦截蓝光/DVD 原盘文件夹（BDMV / CERTIFICATE / VIDEO_TS），单文件 .iso 与独立 .ts 正常放行
+    if is_disc_structure_path(norm_local):
         return None
 
     posix = PurePosixPath(norm_local)

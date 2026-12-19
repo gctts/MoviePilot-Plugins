@@ -60,7 +60,7 @@ class CD2UploadNotify(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png"
     # 插件版本
-    plugin_version = "1.4.0"
+    plugin_version = "1.4.1"
     # 插件作者
     plugin_author = "gctts"
     # 作者主页
@@ -646,7 +646,7 @@ class CD2UploadNotify(_PluginBase):
                                         "component": "VTextField",
                                         "props": {
                                             "model": "upload_extensions",
-                                            "label": "自动上传后缀白名单（逗号分隔）",
+                                            "label": "自动上传后缀白名单（自动拦截 BDMV/VIDEO_TS 原盘目录）",
                                             "placeholder": DEFAULT_UPLOAD_EXTENSIONS,
                                         },
                                     }
