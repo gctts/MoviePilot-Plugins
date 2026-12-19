@@ -45,7 +45,8 @@ _RE_HDR = re.compile(
 
 _RE_TMDB_IN_PATH = re.compile(r"\{(?:tmdb|tmdbid)[=:](\d+)\}", re.I)
 _RE_SE_EP = re.compile(r"(?:^|[^a-z0-9])S(\d{1,2})\s*E(\d{1,3})(?:$|[^a-z0-9])", re.I)
-_RE_TRAIL_TEAM = re.compile(r"-([A-Za-z0-9@._]+)$")
+_RE_TRAIL_TEAM = re.compile(r"-([A-Za-z0-9@]+)$")
+_NON_TEAM_TOKENS = {"dl", "rip", "ray", "hd", "uhd", "web", "hdr", "dv", "sdr", "hevc", "avc"}
 
 
 def parse_preferred_teams(raw: str | Sequence[str] | None) -> Set[str]:
@@ -162,7 +163,7 @@ def _extract_team_from_stem(stem: str, preferred_teams: Set[str]) -> Tuple[str, 
     m_trail = _RE_TRAIL_TEAM.search(stem)
     if m_trail:
         cand = m_trail.group(1).strip()
-        if cand:
+        if cand and cand.lower() not in _NON_TEAM_TOKENS:
             return cand, cand.lower() in preferred_teams
     return "", False
 
