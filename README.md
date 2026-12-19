@@ -9,6 +9,7 @@ MoviePilot V3 自用插件仓库。
 - [媒体库服务器通知](docs/MediaServerMsg.md)，插件 ID：`MediaServerMsg`
 - [订阅助手](docs/SubscribeAssistant.md)，插件 ID：`SubscribeAssistant`
 - [NodeSeek 签到](docs/NodeSeekSign.md)，插件 ID：`nodeseeksign`
+- [清理硬链接](docs/RemoveLink.md)，插件 ID：`RemoveLink`
 
 ## 短剧刮削改动
 
