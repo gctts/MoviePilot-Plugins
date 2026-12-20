@@ -64,7 +64,7 @@ class CD2UploadNotify(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png"
     # 插件版本
-    plugin_version = "1.6.1"
+    plugin_version = "1.6.3"
     # 插件作者
     plugin_author = "gctts"
     # 作者主页

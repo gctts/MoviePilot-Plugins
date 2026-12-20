@@ -124,7 +124,7 @@ onMounted(() => {
           <div class="cd2p-breadcrumb">MoviePilot › 插件 › 运行详情</div>
           <div class="cd2p-title-row">
             <span class="cd2p-title">洗版上传云盘</span>
-            <span class="cd2p-badge">v1.6.2</span>
+            <span class="cd2p-badge">v1.6.3</span>
           </div>
         </div>
       </div>
