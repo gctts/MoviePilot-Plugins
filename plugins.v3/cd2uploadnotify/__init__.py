@@ -7,6 +7,9 @@ from pathlib import PurePosixPath
 from threading import RLock
 from typing import Any, Dict, List, Optional, Tuple
 
+from fastapi import Body
+
+from app.schemas import Response
 from app.schemas.types import EventType, MessageType
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
@@ -34,6 +37,7 @@ from .uploader import (
     DEFAULT_UPLOAD_MAPPINGS,
     DownloadBatchHintCache,
     classify_transfer_batch,
+    evaluate_upload_delay,
     extract_local_transfer_paths,
     extract_transfer_media_context,
     parse_extensions,
@@ -60,7 +64,7 @@ class CD2UploadNotify(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png"
     # 插件版本
-    plugin_version = "1.4.1"
+    plugin_version = "1.5.0"
     # 插件作者
     plugin_author = "gctts"
     # 作者主页
@@ -82,6 +86,7 @@ class CD2UploadNotify(_PluginBase):
         self._uploader: Optional[CloudDriveCopyUploader] = None
         self._download_hints = DownloadBatchHintCache()
         self._upload_extensions = parse_extensions(DEFAULT_UPLOAD_EXTENSIONS)
+        self._upload_config = AutoUploadConfig()
         self._config: Dict[str, Any] = {}
         self._cms_domain: str = "http://10.10.10.40:9526"
         self._cms_api_token: str = "cloud_media_sync"
@@ -136,13 +141,27 @@ class CD2UploadNotify(_PluginBase):
                 else DEFAULT_UPLOAD_EXTENSIONS
             )
             self._upload_extensions = extensions
+            if "p4" in extensions and "mp4" not in extensions:
+                logger.warning(
+                    "[CD2自动上传] 检测到后缀白名单含 `p4` 且缺少 `mp4`，疑似拼写漏字，请检查插件配置！"
+                )
             upload_cfg = AutoUploadConfig(
                 enabled=bool(cfg.get("auto_upload_enabled", False)),
                 mappings=parse_mapping_rules(cfg.get("upload_mappings")),
                 extensions=extensions,
                 conflict_policy=str(cfg.get("copy_conflict_policy") or "skip").strip().lower(),
                 preserve_structure=True,
+                delay_upload_enabled=bool(cfg.get("delay_upload_enabled", False)),
+                delay_upload_mode=str(cfg.get("delay_upload_mode") or "fresh_full_pack").strip().lower(),
+                delay_upload_minutes=_safe_int(
+                    cfg.get("delay_upload_minutes"), default=60, minimum=1, maximum=1440
+                ),
+                delay_fresh_hours=_safe_int(
+                    cfg.get("delay_fresh_hours"), default=6, minimum=1, maximum=168
+                ),
+                delay_when_no_pubdate=bool(cfg.get("delay_when_no_pubdate", True)),
             )
+            self._upload_config = upload_cfg
 
             test_connection = bool(cfg.get("test_connection", False))
             trigger_now = bool(cfg.get("trigger_now", False))
@@ -186,7 +205,14 @@ class CD2UploadNotify(_PluginBase):
                 shared_client_getter=monitor.get_shared_client,
                 emby_checker=emby_checker,
                 on_record=self._append_upload_history,
+                on_delayed_changed=self._save_delayed_jobs,
             )
+            try:
+                saved_delayed = self.get_data("delayed_jobs") or []
+                if isinstance(saved_delayed, list) and saved_delayed:
+                    uploader.load_delayed_jobs(saved_delayed)
+            except Exception as err:
+                logger.warning(f"[CD2自动上传] 恢复延迟上传队列失败：{type(err).__name__}")
             self._monitor = monitor
             self._uploader = uploader
 
@@ -271,10 +297,25 @@ class CD2UploadNotify(_PluginBase):
                 monitor.mark_batch_multi_episode(reason)
 
         if uploader is not None:
+            with self._lock:
+                upload_cfg = self._upload_config
+            delay_secs, delay_reason = evaluate_upload_delay(
+                event.event_data,
+                upload_cfg,
+                hint_cache=self._download_hints,
+            )
             media_ctx = extract_transfer_media_context(
                 event.event_data, single_file=(len(local_paths) == 1)
             )
-            uploader.enqueue_local_paths(local_paths, media_context=media_ctx)
+            uploader.enqueue_local_paths(
+                local_paths,
+                media_context=media_ctx,
+                delay_seconds=delay_secs,
+                delay_reason=delay_reason,
+            )
+
+    def _save_delayed_jobs(self, payload: List[Dict[str, Any]]) -> None:
+        self.save_data("delayed_jobs", payload)
 
     def get_state(self) -> bool:
         """返回插件启用状态。"""
@@ -286,8 +327,51 @@ class CD2UploadNotify(_PluginBase):
         return []
 
     def get_api(self) -> List[Dict[str, Any]]:
-        """本插件不额外暴露 HTTP 接口。"""
-        return []
+        """注册供详情页延迟队列按钮调用的接口。"""
+        return [
+            {
+                "path": "/flush_delayed",
+                "endpoint": self.api_flush_delayed,
+                "auth": "bear",
+                "methods": ["POST"],
+                "summary": "立即投递延迟上传任务",
+            },
+            {
+                "path": "/cancel_delayed",
+                "endpoint": self.api_cancel_delayed,
+                "auth": "bear",
+                "methods": ["POST"],
+                "summary": "取消延迟上传任务",
+            },
+        ]
+
+    def api_flush_delayed(
+        self,
+        job_id: str = "",
+        payload: Optional[Dict[str, Any]] = Body(default=None),
+    ) -> Response:
+        body = payload if isinstance(payload, dict) else {}
+        target_id = str(body.get("job_id") if body.get("job_id") is not None else job_id).strip()
+        with self._lock:
+            uploader = self._uploader
+        if uploader is None:
+            return Response(success=False, message="自动上传模块未启动")
+        count = uploader.flush_delayed_jobs(target_id)
+        return Response(success=True, message=f"已立即投递 {count} 个延迟任务", data={"count": count})
+
+    def api_cancel_delayed(
+        self,
+        job_id: str = "",
+        payload: Optional[Dict[str, Any]] = Body(default=None),
+    ) -> Response:
+        body = payload if isinstance(payload, dict) else {}
+        target_id = str(body.get("job_id") if body.get("job_id") is not None else job_id).strip()
+        with self._lock:
+            uploader = self._uploader
+        if uploader is None:
+            return Response(success=False, message="自动上传模块未启动")
+        count = uploader.cancel_delayed_jobs(target_id)
+        return Response(success=True, message=f"已取消 {count} 个延迟任务", data={"count": count})
 
     def get_service(self) -> List[Dict[str, Any]]:
         """使用独立守护线程维持 gRPC 实时流与异步投递队列，无需额外 Cron 定时任务。"""
@@ -679,6 +763,85 @@ class CD2UploadNotify(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "delay_upload_enabled",
+                                            "label": "延迟上传（等别人先传命中秒传）",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSelect",
+                                        "props": {
+                                            "model": "delay_upload_mode",
+                                            "label": "延迟对象",
+                                            "items": [
+                                                {"title": "仅新发布全集包（推荐）", "value": "fresh_full_pack"},
+                                                {"title": "所有全集包", "value": "all_full_pack"},
+                                                {"title": "所有新发布资源（含电影单集）", "value": "fresh_all"},
+                                            ],
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 2},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "delay_upload_minutes",
+                                            "label": "延迟分钟",
+                                            "type": "number",
+                                            "placeholder": "60",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 2},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "delay_fresh_hours",
+                                            "label": "新发布阈值(小时)",
+                                            "type": "number",
+                                            "placeholder": "6",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 2},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "delay_when_no_pubdate",
+                                            "label": "无发布时间仍延迟",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12, "md": 6},
                                 "content": [
                                     {
@@ -970,6 +1133,11 @@ class CD2UploadNotify(_PluginBase):
             "copy_conflict_policy": "skip",
             "upload_extensions": DEFAULT_UPLOAD_EXTENSIONS,
             "upload_mappings": DEFAULT_UPLOAD_MAPPINGS,
+            "delay_upload_enabled": False,
+            "delay_upload_mode": "fresh_full_pack",
+            "delay_upload_minutes": 60,
+            "delay_fresh_hours": 6,
+            "delay_when_no_pubdate": True,
             "emby_check_enabled": False,
             "emby_skip_equal": True,
             "emby_host": "http://10.10.10.40:8096",
@@ -1131,6 +1299,127 @@ class CD2UploadNotify(_PluginBase):
                 ],
             }
         )
+
+        # 延迟待投递队列（重启持久化，支持立即投递/取消）
+        delayed_items = uploader.get_delayed_jobs_snapshot() if uploader is not None else []
+        if delayed_items:
+            d_rows = []
+            for d_item in delayed_items[:20]:
+                jid = str(d_item.get("job_id") or "")
+                d_rows.append(
+                    {
+                        "component": "tr",
+                        "content": [
+                            {"component": "td", "text": str(d_item.get("source") or "")},
+                            {"component": "td", "text": str(d_item.get("delay_reason") or "")},
+                            {
+                                "component": "td",
+                                "props": {"class": "text-no-wrap"},
+                                "text": f"{d_item.get('due_at', '')}（剩 {d_item.get('remaining_minutes', 0)} 分钟）",
+                            },
+                            {
+                                "component": "td",
+                                "props": {"class": "text-no-wrap"},
+                                "content": [
+                                    {
+                                        "component": "VBtn",
+                                        "props": {"size": "x-small", "color": "primary", "variant": "tonal", "class": "mr-1"},
+                                        "text": "立即投递",
+                                        "events": {
+                                            "click": {
+                                                "api": "plugin/CD2UploadNotify/flush_delayed",
+                                                "method": "post",
+                                                "params": {"job_id": jid},
+                                            }
+                                        },
+                                    },
+                                    {
+                                        "component": "VBtn",
+                                        "props": {"size": "x-small", "color": "error", "variant": "text"},
+                                        "text": "取消",
+                                        "events": {
+                                            "click": {
+                                                "api": "plugin/CD2UploadNotify/cancel_delayed",
+                                                "method": "post",
+                                                "params": {"job_id": jid},
+                                            }
+                                        },
+                                    },
+                                ],
+                            },
+                        ],
+                    }
+                )
+            cards.append(
+                {
+                    "component": "VCard",
+                    "props": {"variant": "outlined", "class": "mb-4"},
+                    "content": [
+                        {
+                            "component": "div",
+                            "props": {"class": "d-flex justify-space-between align-center px-4 py-2 ga-2 flex-wrap"},
+                            "content": [
+                                {
+                                    "component": "span",
+                                    "props": {"class": "text-subtitle-2 font-weight-bold"},
+                                    "text": f"延迟待投递队列（共 {len(delayed_items)} 个，到期自动重新检查 Emby 洗版去重）",
+                                },
+                                {
+                                    "component": "div",
+                                    "props": {"class": "d-flex ga-2"},
+                                    "content": [
+                                        {
+                                            "component": "VBtn",
+                                            "props": {"size": "x-small", "color": "primary", "variant": "tonal"},
+                                            "text": "全部立即投递",
+                                            "events": {
+                                                "click": {
+                                                    "api": "plugin/CD2UploadNotify/flush_delayed",
+                                                    "method": "post",
+                                                    "params": {"job_id": ""},
+                                                }
+                                            },
+                                        },
+                                        {
+                                            "component": "VBtn",
+                                            "props": {"size": "x-small", "color": "error", "variant": "text"},
+                                            "text": "全部取消",
+                                            "events": {
+                                                "click": {
+                                                    "api": "plugin/CD2UploadNotify/cancel_delayed",
+                                                    "method": "post",
+                                                    "params": {"job_id": ""},
+                                                }
+                                            },
+                                        },
+                                    ],
+                                },
+                            ],
+                        },
+                        {
+                            "component": "VTable",
+                            "props": {"hover": True, "density": "compact"},
+                            "content": [
+                                {
+                                    "component": "thead",
+                                    "content": [
+                                        {
+                                            "component": "tr",
+                                            "content": [
+                                                {"component": "th", "text": "CD2源文件"},
+                                                {"component": "th", "text": "延迟原因"},
+                                                {"component": "th", "text": "预计投递时间"},
+                                                {"component": "th", "text": "操作"},
+                                            ],
+                                        }
+                                    ],
+                                },
+                                {"component": "tbody", "content": d_rows},
+                            ],
+                        },
+                    ],
+                }
+            )
 
         # MP 自动投递 CD2 记录表
         if upload_history or upload_status.get("enabled"):

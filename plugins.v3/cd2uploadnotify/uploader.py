@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 import re
+import time
+import uuid
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from queue import Empty, Queue
 from threading import Event, RLock, Thread
@@ -67,6 +69,61 @@ class UploadJob:
     meta_pix: str = ""
     meta_effect: str = ""
     meta_team: str = ""
+    job_id: str = ""
+    due_at_ts: float = 0.0
+    delay_reason: str = ""
+    batch_label: str = ""
+
+    def to_delayed_dict(self) -> Dict[str, Any]:
+        """序列化为可持久化到插件数据库的延迟队列记录。"""
+        return {
+            "job_id": self.job_id,
+            "local_path": self.local_path,
+            "cd2_source_path": self.cd2_source_path,
+            "cd2_dest_base": self.cd2_dest_base,
+            "rel_parent": self.rel_parent,
+            "cd2_dest_dir": self.cd2_dest_dir,
+            "created_at": self.created_at,
+            "media_type": self.media_type,
+            "tmdb_id": self.tmdb_id,
+            "season": self.season,
+            "episode": self.episode,
+            "meta_pix": self.meta_pix,
+            "meta_effect": self.meta_effect,
+            "meta_team": self.meta_team,
+            "due_at_ts": float(self.due_at_ts),
+            "delay_reason": self.delay_reason,
+            "batch_label": self.batch_label,
+        }
+
+    @classmethod
+    def from_delayed_dict(cls, data: Mapping[str, Any]) -> Optional["UploadJob"]:
+        """从持久化记录恢复 UploadJob。"""
+        local_p = str(data.get("local_path") or "").strip()
+        src_p = str(data.get("cd2_source_path") or "").strip()
+        dst_base = str(data.get("cd2_dest_base") or "").strip()
+        dst_dir = str(data.get("cd2_dest_dir") or "").strip()
+        if not (local_p and src_p and dst_base and dst_dir):
+            return None
+        return cls(
+            local_path=local_p,
+            cd2_source_path=src_p,
+            cd2_dest_base=dst_base,
+            rel_parent=str(data.get("rel_parent") or ""),
+            cd2_dest_dir=dst_dir,
+            created_at=str(data.get("created_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+            media_type=str(data.get("media_type") or ""),
+            tmdb_id=data.get("tmdb_id"),
+            season=data.get("season"),
+            episode=data.get("episode"),
+            meta_pix=str(data.get("meta_pix") or ""),
+            meta_effect=str(data.get("meta_effect") or ""),
+            meta_team=str(data.get("meta_team") or ""),
+            job_id=str(data.get("job_id") or uuid.uuid4().hex[:12]),
+            due_at_ts=float(data.get("due_at_ts") or 0.0),
+            delay_reason=str(data.get("delay_reason") or ""),
+            batch_label=str(data.get("batch_label") or ""),
+        )
 
 
 @dataclass
@@ -79,6 +136,12 @@ class AutoUploadConfig:
     conflict_policy: str = "skip"
     preserve_structure: bool = True
     dedupe_window_seconds: int = 30
+    # 延迟上传配置（等别人先传完再命中 115 秒传）
+    delay_upload_enabled: bool = False
+    delay_upload_mode: str = "fresh_full_pack"  # fresh_full_pack | all_full_pack | fresh_all
+    delay_upload_minutes: int = 60
+    delay_fresh_hours: int = 6
+    delay_when_no_pubdate: bool = True
 
 
 def parse_extensions(raw: str | Sequence[str] | None) -> Set[str]:
@@ -328,10 +391,97 @@ _MULTI_EPISODE_TITLE_PATTERNS = (
     re.compile(r"全\s*\d{1,3}\s*[集话話]"),
     re.compile(r"(?:全集|合集|complete\s+season|complete\s+series)", re.I),
 )
+# 精确区分「真全集包」vs「连载更新（如 第13-14集 / 更新至14集）」
+_FULL_PACK_EXPLICIT_PATTERN = re.compile(
+    r"(?:全\s*\d{1,4}\s*[集期话話]|共\s*\d{1,4}\s*[集期话話]|全集|合集|完结|complete(?:\s*(?:season|series))?|season\s*pack)",
+    re.I,
+)
+_ONGOING_EPISODE_EXCLUDE_PATTERN = re.compile(
+    r"(?:\bE\d{1,4}\b|\bEP\d{1,4}\b|第\s*\d{1,4}(?:\s*[-~～至到]\s*\d{1,4})?\s*[集期话話]|更(?:新)?至\s*(?:第\s*)?\d{1,4}\s*[集期话話])",
+    re.I,
+)
 _SINGLE_EPISODE_TITLE_PATTERN = re.compile(
     r"(?:\bS\d{1,2}\s*E\d{1,3}\b|\bEP?\d{1,3}\b|第\s*\d{1,3}\s*[集话話])", re.I
 )
 _SEASON_TITLE_PATTERN = re.compile(r"(?:\bS\d{1,2}\b|Season\s*\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*季)", re.I)
+
+
+def parse_pubdate_timestamp(raw: Any) -> Optional[float]:
+    """将 MP torrent_info.pubdate 安全解析为 UNIX epoch 秒数。"""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val > 1e12:
+            val /= 1000.0
+        return val if val > 0 else None
+    if isinstance(raw, datetime):
+        if raw.tzinfo is None:
+            return raw.replace(tzinfo=timezone.utc).timestamp() if False else raw.timestamp()
+        return raw.timestamp()
+    text = str(raw).strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        val = float(text)
+        if val > 1e12:
+            val /= 1000.0
+        return val if val > 0 else None
+    norm = text.replace("Z", "+00:00").replace("/", "-")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"):
+        try:
+            dt = datetime.strptime(norm, fmt)
+            return dt.timestamp()
+        except ValueError:
+            pass
+    try:
+        dt = datetime.fromisoformat(norm)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def is_full_season_pack_from_meta(
+    media_type: Any,
+    meta: Any = None,
+    torrent_title: str = "",
+    torrent_desc: str = "",
+) -> Tuple[bool, str]:
+    """
+    精确判定是否属于「真正的整季/全集包」（修正 MP 连载 `第13-14集` / `更新至14集` 误判问题）。
+    """
+    mtype = _normalize_media_type(media_type)
+    if mtype == "unknown" and meta is not None:
+        mtype = _normalize_media_type(_field(meta, "type"))
+    if mtype == "movie":
+        return False, ""
+
+    combined = " ".join(part for part in (str(torrent_title or "").strip(), str(torrent_desc or "").strip()) if part)
+    if combined and _FULL_PACK_EXPLICIT_PATTERN.search(combined):
+        return True, "标题/副标题标明全集/完结包"
+
+    # 若主标题或副标题明确写了单集或连载范围（第13-14集 / 更新至14集 / E13），则不是全集包
+    if combined and _ONGOING_EPISODE_EXCLUDE_PATTERN.search(combined):
+        return False, ""
+
+    if meta is not None:
+        ep_list = _field(meta, "episode_list") or []
+        begin_ep = _field(meta, "begin_episode")
+        end_ep = _field(meta, "end_episode")
+        begin_season = _field(meta, "begin_season")
+        if (
+            mtype == "tv"
+            and begin_season is not None
+            and begin_ep is None
+            and end_ep is None
+            and not ep_list
+        ):
+            return True, f"整季包(S{int(begin_season):02d})"
+
+    if mtype == "tv" and combined and _SEASON_TITLE_PATTERN.search(combined):
+        return True, "标题为整季包且无单集/连载标记"
+
+    return False, ""
 
 
 def _normalize_media_type(raw_type: Any) -> str:
@@ -414,7 +564,7 @@ def is_multi_episode_from_meta(
 
 
 class DownloadBatchHintCache:
-    """按 download_hash 缓存 MP DownloadAdded 事件的单集/多集判定结果。"""
+    """按 download_hash 缓存 MP DownloadAdded 事件的单集/多集、全集包与发布时间(pubdate)信息。"""
 
     _TTL_SECONDS = 24 * 3600.0
     _MAX_ENTRIES = 500
@@ -423,19 +573,22 @@ class DownloadBatchHintCache:
         self._lock = RLock()
         self._clock = clock
         self._entries: Dict[str, Tuple[bool, str, float]] = {}
+        self._details: Dict[str, Dict[str, Any]] = {}
 
     def _prune(self, now: float) -> None:
         expired = [k for k, (_, _, ts) in self._entries.items() if (now - ts) > self._TTL_SECONDS]
         for k in expired:
             self._entries.pop(k, None)
+            self._details.pop(k, None)
         while len(self._entries) > self._MAX_ENTRIES:
             oldest_key = min(self._entries.items(), key=lambda item: item[1][2])[0]
             self._entries.pop(oldest_key, None)
+            self._details.pop(oldest_key, None)
 
     def record_download_added(
         self, event_data: Any
     ) -> Optional[Tuple[str, bool, str]]:
-        """解析并缓存 EventType.DownloadAdded 事件中的种子类型。"""
+        """解析并缓存 EventType.DownloadAdded 事件中的种子类型与发布时间。"""
         dl_hash = str(_field(event_data, "hash") or "").strip().lower()
         if not dl_hash:
             return None
@@ -451,15 +604,35 @@ class DownloadBatchHintCache:
             or _field(meta_info, "title")
             or ""
         )
+        torrent_desc = str(_field(torrent_info, "description") or "")
+        pubdate_ts = parse_pubdate_timestamp(_field(torrent_info, "pubdate"))
+
         is_multi, reason = is_multi_episode_from_meta(
             media_type=media_type,
             meta=meta_info,
             torrent_title=torrent_title,
         )
+        is_full_pack, full_reason = is_full_season_pack_from_meta(
+            media_type=media_type,
+            meta=meta_info,
+            torrent_title=torrent_title,
+            torrent_desc=torrent_desc,
+        )
         now = self._clock()
         with self._lock:
             self._prune(now)
             self._entries[dl_hash] = (is_multi, reason, now)
+            self._details[dl_hash] = {
+                "is_multi": is_multi,
+                "reason": reason,
+                "is_full_pack": is_full_pack,
+                "full_reason": full_reason,
+                "pubdate_ts": pubdate_ts,
+                "torrent_title": torrent_title,
+                "torrent_desc": torrent_desc,
+                "media_type": _normalize_media_type(media_type),
+                "ts": now,
+            }
         return dl_hash, is_multi, reason
 
     def lookup(self, download_hash: Any) -> Optional[Tuple[bool, str]]:
@@ -474,8 +647,99 @@ class DownloadBatchHintCache:
             is_multi, reason, ts = item
             if (now - ts) > self._TTL_SECONDS:
                 self._entries.pop(dl_hash, None)
+                self._details.pop(dl_hash, None)
                 return None
             return is_multi, reason
+
+    def lookup_detail(self, download_hash: Any) -> Optional[Dict[str, Any]]:
+        dl_hash = str(download_hash or "").strip().lower()
+        if not dl_hash:
+            return None
+        now = self._clock()
+        with self._lock:
+            detail = self._details.get(dl_hash)
+            if detail is None:
+                return None
+            if (now - float(detail.get("ts") or 0.0)) > self._TTL_SECONDS:
+                self._entries.pop(dl_hash, None)
+                self._details.pop(dl_hash, None)
+                return None
+            return dict(detail)
+
+
+def evaluate_upload_delay(
+    event_data: Any,
+    upload_config: AutoUploadConfig,
+    hint_cache: Optional[DownloadBatchHintCache] = None,
+    wall_clock: Callable[[], float] = time.time,
+) -> Tuple[float, str]:
+    """
+    判定一次 TransferComplete 是否应延迟投递至 CD2（返回 `(delay_seconds, reason)`）。
+
+    支持 3 种模式：
+    - `fresh_full_pack`：仅对「新发布（pubdate ≤ fresh_hours）的真全集包」延迟；
+    - `all_full_pack`：对所有「真全集包」延迟（不看发布时间）；
+    - `fresh_all`：对所有新发布资源（含电影/单集/连载）延迟。
+    """
+    if not upload_config.delay_upload_enabled:
+        return 0.0, ""
+    delay_secs = max(0, int(upload_config.delay_upload_minutes or 0)) * 60.0
+    if delay_secs <= 0:
+        return 0.0, ""
+
+    mode = str(upload_config.delay_upload_mode or "fresh_full_pack").strip().lower()
+    fresh_secs = max(1, int(upload_config.delay_fresh_hours or 6)) * 3600.0
+    dl_hash = _field(event_data, "download_hash")
+    detail = hint_cache.lookup_detail(dl_hash) if (hint_cache is not None and dl_hash) else None
+
+    mediainfo = _field(event_data, "mediainfo")
+    meta = _field(event_data, "meta")
+    media_type = _normalize_media_type(_field(mediainfo, "type"))
+    if media_type == "unknown" and meta is not None:
+        media_type = _normalize_media_type(_field(meta, "type"))
+
+    if detail is not None:
+        is_full_pack = bool(detail.get("is_full_pack"))
+        full_reason = str(detail.get("full_reason") or "")
+        pubdate_ts = detail.get("pubdate_ts")
+    else:
+        src_title = str(_field(meta, "org_string") or "")
+        is_full_pack, full_reason = is_full_season_pack_from_meta(
+            media_type=media_type,
+            meta=meta,
+            torrent_title=src_title,
+        )
+        pubdate_ts = None
+
+    now = wall_clock()
+    is_fresh: Optional[bool] = None
+    age_desc = ""
+    if pubdate_ts is not None:
+        age_secs = max(0.0, now - float(pubdate_ts))
+        is_fresh = age_secs <= fresh_secs
+        age_hours = age_secs / 3600.0
+        age_desc = f"发布于{age_hours:.1f}小时前" if age_hours >= 1.0 else f"发布于{int(age_secs // 60)}分钟前"
+
+    if mode == "all_full_pack":
+        if is_full_pack:
+            return delay_secs, f"全集包延迟上传（{full_reason}）"
+        return 0.0, ""
+
+    if mode == "fresh_all":
+        if is_fresh is True:
+            return delay_secs, f"新发布资源延迟上传（{age_desc}）"
+        if is_fresh is None and upload_config.delay_when_no_pubdate:
+            return delay_secs, "未获取到发布时间，按规则延迟上传"
+        return 0.0, ""
+
+    # 默认: fresh_full_pack
+    if not is_full_pack:
+        return 0.0, ""
+    if is_fresh is True:
+        return delay_secs, f"新发布全集包延迟上传（{full_reason}，{age_desc}）"
+    if is_fresh is None and upload_config.delay_when_no_pubdate:
+        return delay_secs, f"全集包延迟上传（{full_reason}，未获取到发布时间）"
+    return 0.0, ""
 
 
 def detect_multi_episode_source_dir(
@@ -659,7 +923,9 @@ class CloudDriveCopyUploader:
         shared_client_getter: Optional[Callable[[], Any]] = None,
         emby_checker: Any = None,
         on_record: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_delayed_changed: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
         clock: Callable[[], float] = monotonic,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self._monitor_config = monitor_config
         self._upload_config = upload_config
@@ -668,13 +934,16 @@ class CloudDriveCopyUploader:
         self._shared_client_getter = shared_client_getter
         self._emby_checker = emby_checker
         self._on_record = on_record
+        self._on_delayed_changed = on_delayed_changed
         self._clock = clock
+        self._wall_clock = wall_clock
 
         self._queue: "Queue[Optional[UploadJob]]" = Queue()
         self._stop_event = Event()
         self._lock = RLock()
         self._worker: Optional[Thread] = None
         self._recent_submitted: Dict[str, float] = {}
+        self._delayed_jobs: List[UploadJob] = []
         self._ensured_dirs: Dict[str, float] = {}
         self._records: Deque[Dict[str, Any]] = deque(maxlen=self._MAX_RECORDS)
         self._submitted_count: int = 0
@@ -731,17 +1000,133 @@ class CloudDriveCopyUploader:
             worker.join(timeout=timeout)
         self._worker = None
 
+    def _persist_delayed_locked(self) -> None:
+        if not callable(self._on_delayed_changed):
+            return
+        payload = [j.to_delayed_dict() for j in self._delayed_jobs]
+        try:
+            self._on_delayed_changed(payload)
+        except Exception as err:
+            self._logger.warning(f"[CD2自动上传] 持久化延迟队列失败：{type(err).__name__}")
+
+    def load_delayed_jobs(self, raw_jobs: Optional[Sequence[Mapping[str, Any]]]) -> int:
+        """从插件持久化数据恢复未到期的延迟上传任务。"""
+        restored: List[UploadJob] = []
+        seen_keys: Set[str] = set()
+        for item in raw_jobs or []:
+            if not isinstance(item, Mapping):
+                continue
+            job = UploadJob.from_delayed_dict(item)
+            if job is None:
+                continue
+            dk = f"{job.cd2_source_path}->{job.cd2_dest_dir}"
+            if dk in seen_keys:
+                continue
+            seen_keys.add(dk)
+            restored.append(job)
+        with self._lock:
+            self._delayed_jobs = restored
+        if restored:
+            self._logger.info(f"[CD2自动上传] 已恢复 {len(restored)} 个延迟待投递任务")
+        return len(restored)
+
+    def promote_due_delayed_jobs(self) -> int:
+        """将所有已到期的延迟任务移入即时投递队列。"""
+        now_wall = self._wall_clock()
+        due: List[UploadJob] = []
+        with self._lock:
+            remaining: List[UploadJob] = []
+            for job in self._delayed_jobs:
+                if job.due_at_ts <= now_wall:
+                    due.append(job)
+                else:
+                    remaining.append(job)
+            if not due:
+                return 0
+            self._delayed_jobs = remaining
+            self._persist_delayed_locked()
+            for job in due:
+                self._queue.put(job)
+                self._logger.info(
+                    f"[CD2自动上传] 延迟到期，开始投递（将重新执行 Emby 洗版去重）：{job.cd2_source_path}"
+                )
+        return len(due)
+
+    def flush_delayed_jobs(self, job_id: str = "") -> int:
+        """手动立即投递全部或指定延迟任务。"""
+        target_id = str(job_id or "").strip()
+        flushed: List[UploadJob] = []
+        with self._lock:
+            remaining: List[UploadJob] = []
+            for job in self._delayed_jobs:
+                if not target_id or job.job_id == target_id:
+                    flushed.append(job)
+                else:
+                    remaining.append(job)
+            if not flushed:
+                return 0
+            self._delayed_jobs = remaining
+            self._persist_delayed_locked()
+            for job in flushed:
+                self._queue.put(job)
+        self._logger.info(f"[CD2自动上传] 手动立即投递 {len(flushed)} 个延迟任务")
+        return len(flushed)
+
+    def cancel_delayed_jobs(self, job_id: str = "") -> int:
+        """取消全部或指定延迟任务。"""
+        target_id = str(job_id or "").strip()
+        cancelled = 0
+        with self._lock:
+            remaining: List[UploadJob] = []
+            for job in self._delayed_jobs:
+                if not target_id or job.job_id == target_id:
+                    cancelled += 1
+                else:
+                    remaining.append(job)
+            if not cancelled:
+                return 0
+            self._delayed_jobs = remaining
+            self._persist_delayed_locked()
+        self._logger.info(f"[CD2自动上传] 已取消 {cancelled} 个延迟待投递任务")
+        return cancelled
+
+    def get_delayed_jobs_snapshot(self) -> List[Dict[str, Any]]:
+        """返回供详情页展示的延迟队列快照。"""
+        now_wall = self._wall_clock()
+        with self._lock:
+            items = sorted(self._delayed_jobs, key=lambda j: j.due_at_ts)
+            result: List[Dict[str, Any]] = []
+            for j in items:
+                rem_secs = max(0.0, j.due_at_ts - now_wall)
+                due_str = datetime.fromtimestamp(j.due_at_ts).strftime("%Y-%m-%d %H:%M:%S")
+                result.append(
+                    {
+                        "job_id": j.job_id,
+                        "source": j.cd2_source_path,
+                        "dest_dir": j.cd2_dest_dir,
+                        "due_at": due_str,
+                        "remaining_minutes": round(rem_secs / 60.0, 1),
+                        "delay_reason": j.delay_reason,
+                        "created_at": j.created_at,
+                    }
+                )
+            return result
+
     def enqueue_local_paths(
         self,
         local_paths: Sequence[str],
         media_context: Optional[Dict[str, Any]] = None,
+        delay_seconds: float = 0.0,
+        delay_reason: str = "",
     ) -> int:
-        """过滤并投递一批 MP 本地文件路径到异步 CopyFile 队列，返回实际入队数量。"""
+        """过滤并投递一批 MP 本地文件路径到即时或延迟 CopyFile 队列，返回实际入队数量。"""
         if not self._upload_config.enabled or not self._upload_config.mappings:
             return 0
 
         now = self._clock()
+        now_wall = self._wall_clock()
         dedupe_secs = max(1, int(self._upload_config.dedupe_window_seconds))
+        use_delay = float(delay_seconds or 0.0) > 0.0
         enqueued = 0
 
         with self._lock:
@@ -753,6 +1138,7 @@ class CloudDriveCopyUploader:
             ]
             for key in expired:
                 self._recent_submitted.pop(key, None)
+            delayed_keys = {f"{j.cd2_source_path}->{j.cd2_dest_dir}" for j in self._delayed_jobs}
 
             for raw_path in local_paths:
                 job = build_upload_job(
@@ -763,19 +1149,55 @@ class CloudDriveCopyUploader:
                     media_context=media_context,
                 )
                 if job is None:
+                    ext = PurePosixPath(normalize_cloud_path(raw_path)).suffix.lower().lstrip(".")
+                    if ext and self._upload_config.extensions and ext not in self._upload_config.extensions:
+                        self._logger.debug(
+                            f"[CD2自动上传] 后缀 .{ext} 不在白名单，跳过：{raw_path}"
+                        )
                     continue
                 dedupe_key = f"{job.cd2_source_path}->{job.cd2_dest_dir}"
-                if dedupe_key in self._recent_submitted:
+                if dedupe_key in self._recent_submitted or dedupe_key in delayed_keys:
                     self._logger.debug(
-                        f"[CD2自动上传] 跳过短时间内重复任务：{job.cd2_source_path}"
+                        f"[CD2自动上传] 跳过短时间内重复或已在延迟队列中的任务：{job.cd2_source_path}"
                     )
                     continue
-                self._recent_submitted[dedupe_key] = now
-                self._queue.put(job)
-                enqueued += 1
-                self._logger.info(
-                    f"[CD2自动上传] 已加入上传队列：{job.cd2_source_path} → {job.cd2_dest_dir}"
-                )
+                if use_delay:
+                    due_ts = now_wall + float(delay_seconds)
+                    delayed_job = UploadJob(
+                        local_path=job.local_path,
+                        cd2_source_path=job.cd2_source_path,
+                        cd2_dest_base=job.cd2_dest_base,
+                        rel_parent=job.rel_parent,
+                        cd2_dest_dir=job.cd2_dest_dir,
+                        created_at=job.created_at,
+                        media_type=job.media_type,
+                        tmdb_id=job.tmdb_id,
+                        season=job.season,
+                        episode=job.episode,
+                        meta_pix=job.meta_pix,
+                        meta_effect=job.meta_effect,
+                        meta_team=job.meta_team,
+                        job_id=uuid.uuid4().hex[:12],
+                        due_at_ts=due_ts,
+                        delay_reason=delay_reason,
+                        batch_label=str((media_context or {}).get("batch_label") or ""),
+                    )
+                    self._delayed_jobs.append(delayed_job)
+                    delayed_keys.add(dedupe_key)
+                    enqueued += 1
+                    due_str = datetime.fromtimestamp(due_ts).strftime("%H:%M:%S")
+                    self._logger.info(
+                        f"[CD2自动上传] 已加入延迟队列（{delay_reason}，预计 {due_str} 投递）：{job.cd2_source_path}"
+                    )
+                else:
+                    self._recent_submitted[dedupe_key] = now
+                    self._queue.put(job)
+                    enqueued += 1
+                    self._logger.info(
+                        f"[CD2自动上传] 已加入上传队列：{job.cd2_source_path} → {job.cd2_dest_dir}"
+                    )
+            if use_delay and enqueued > 0:
+                self._persist_delayed_locked()
         return enqueued
 
     def _ensure_remote_dir(self, client: Any, base_dir: str, rel_parent: str) -> None:
@@ -947,6 +1369,10 @@ class CloudDriveCopyUploader:
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
+                self.promote_due_delayed_jobs()
+            except Exception as err:
+                self._logger.error(f"[CD2自动上传] 检查延迟队列异常：{type(err).__name__}: {err}")
+            try:
                 job = self._queue.get(timeout=1.0)
             except Empty:
                 continue
@@ -968,6 +1394,11 @@ class CloudDriveCopyUploader:
                     and getattr(getattr(self._emby_checker, "_config", None), "enabled", False)
                 ),
                 "queue_size": self._queue.qsize(),
+                "delayed_count": len(self._delayed_jobs),
+                "delay_upload_enabled": self._upload_config.delay_upload_enabled,
+                "delay_upload_mode": self._upload_config.delay_upload_mode,
+                "delay_upload_minutes": self._upload_config.delay_upload_minutes,
+                "delay_fresh_hours": self._upload_config.delay_fresh_hours,
                 "submitted_count": self._submitted_count,
                 "skipped_count": self._skipped_count,
                 "failed_count": self._failed_count,
