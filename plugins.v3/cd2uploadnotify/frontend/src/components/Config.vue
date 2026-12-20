@@ -136,7 +136,7 @@ onMounted(async () => {
           <div class="cd2u-breadcrumb">MoviePilot › 插件</div>
           <div class="cd2u-title-row">
             <span class="cd2u-title">洗版上传云盘</span>
-            <span class="cd2u-badge">v1.6.0</span>
+            <span class="cd2u-badge">v1.6.1</span>
           </div>
         </div>
       </div>

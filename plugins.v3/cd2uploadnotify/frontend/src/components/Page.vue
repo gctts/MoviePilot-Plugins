@@ -1,0 +1,497 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+
+import logoUrl from '../assets/logo.png'
+import type { ApiResponse, PluginApi, SummaryPayload } from '../config/schema'
+
+interface DelayedJobItem {
+  job_id: string
+  source: string
+  dest_dir: string
+  due_at: string
+  remaining_minutes: number
+  delay_reason: string
+  created_at: string
+}
+
+interface UploadHistoryItem {
+  time: string
+  source: string
+  dest_dir: string
+  status: string
+  success: boolean
+  detail: string
+}
+
+interface CmsHistoryItem {
+  time: string
+  mode: string
+  file_count: number
+  sample: string
+  success: boolean
+  detail: string
+}
+
+interface DetailPayload {
+  summary: SummaryPayload
+  delayed_jobs: DelayedJobItem[]
+  upload_history: UploadHistoryItem[]
+  cms_history: CmsHistoryItem[]
+  last_check?: { ok?: boolean; checked_at?: string; message?: string } | null
+}
+
+const props = defineProps<{
+  api?: PluginApi
+  show_switch?: boolean
+}>()
+
+const emit = defineEmits<{
+  switch: []
+  close: []
+  layout: [{ maxWidth: string }]
+}>()
+
+emit('layout', { maxWidth: '68rem' })
+
+const loading = ref(false)
+const actionBusy = ref(false)
+const feedback = ref<{ type: 'success' | 'error'; text: string } | null>(null)
+const detail = ref<DetailPayload | null>(null)
+
+const summary = computed(() => detail.value?.summary ?? null)
+const delayedJobs = computed(() => detail.value?.delayed_jobs ?? [])
+const uploadHistory = computed(() => detail.value?.upload_history ?? [])
+const cmsHistory = computed(() => detail.value?.cms_history ?? [])
+
+const statusColor = (status: string, ok: boolean): string => {
+  if (status === '秒传成功') return 'success'
+  if (status === '流量上传') return 'info'
+  if (status === '已跳过' || status === 'CD2跳过') return 'secondary'
+  if (status === '上传失败' || status === '投递失败' || !ok) return 'error'
+  return 'primary'
+}
+
+const fetchDetail = async () => {
+  if (!props.api) return
+  loading.value = true
+  try {
+    const res = await props.api.get<ApiResponse<DetailPayload>>('plugin/CD2UploadNotify/detail')
+    if (res?.success && res.data) {
+      detail.value = res.data
+    } else if (res?.message) {
+      feedback.value = { type: 'error', text: res.message }
+    }
+  } catch {
+    feedback.value = { type: 'error', text: '读取详情数据失败，请稍后重试' }
+  } finally {
+    loading.value = false
+  }
+}
+
+const runDelayedAction = async (endpoint: 'flush_delayed' | 'cancel_delayed', jobId = '') => {
+  if (!props.api?.post) return
+  actionBusy.value = true
+  feedback.value = null
+  try {
+    const res = await props.api.post<ApiResponse<unknown>>(`plugin/CD2UploadNotify/${endpoint}`, {
+      job_id: jobId,
+    })
+    feedback.value = {
+      type: res?.success ? 'success' : 'error',
+      text: res?.message || (res?.success ? '操作成功' : '操作失败'),
+    }
+    await fetchDetail()
+  } catch {
+    feedback.value = { type: 'error', text: '请求失败，请检查插件运行状态' }
+  } finally {
+    actionBusy.value = false
+  }
+}
+
+onMounted(() => {
+  fetchDetail()
+})
+</script>
+
+<template>
+  <div class="cd2p-shell">
+    <header class="cd2p-header">
+      <div class="cd2p-brand">
+        <img :src="logoUrl" alt="洗版上传云盘" class="cd2p-logo" />
+        <div>
+          <div class="cd2p-breadcrumb">MoviePilot › 插件 › 运行详情</div>
+          <div class="cd2p-title-row">
+            <span class="cd2p-title">洗版上传云盘</span>
+            <span class="cd2p-badge">v1.6.1</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="cd2p-actions">
+        <v-btn
+          variant="tonal"
+          color="primary"
+          size="small"
+          prepend-icon="mdi-refresh"
+          :loading="loading"
+          @click="fetchDetail"
+        >
+          刷新
+        </v-btn>
+        <v-btn
+          variant="tonal"
+          size="small"
+          prepend-icon="mdi-cog-outline"
+          @click="emit('switch')"
+        >
+          插件配置
+        </v-btn>
+        <v-btn variant="outlined" size="small" prepend-icon="mdi-close" @click="emit('close')">
+          关闭
+        </v-btn>
+      </div>
+    </header>
+
+    <main class="cd2p-main">
+      <v-alert
+        v-if="feedback"
+        :type="feedback.type"
+        variant="tonal"
+        density="compact"
+        closable
+        class="mb-4"
+        @click:close="feedback = null"
+      >
+        {{ feedback.text }}
+      </v-alert>
+
+      <!-- 顶部状态概览卡 -->
+      <div class="cd2p-stats">
+        <div class="cd2p-stat">
+          <div class="cd2p-stat-label">监控模式</div>
+          <div class="cd2p-stat-value">{{ summary?.mode || '读取中…' }}</div>
+          <div class="cd2p-stat-sub">{{ summary?.auth_mode || '-' }}</div>
+        </div>
+        <div class="cd2p-stat">
+          <div class="cd2p-stat-label">活跃上传任务</div>
+          <div class="cd2p-stat-value">{{ summary?.active_count ?? 0 }}</div>
+          <div class="cd2p-stat-sub">待通知文件 {{ summary?.pending_count ?? 0 }} 个</div>
+        </div>
+        <div class="cd2p-stat">
+          <div class="cd2p-stat-label">延迟待投递</div>
+          <div class="cd2p-stat-value">{{ summary?.delayed_count ?? 0 }}</div>
+          <div class="cd2p-stat-sub">即时队列 {{ summary?.queue_size ?? 0 }} 个</div>
+        </div>
+        <div class="cd2p-stat">
+          <div class="cd2p-stat-label">防抖与洗版</div>
+          <div class="cd2p-stat-value">
+            {{ summary?.debounce_seconds ?? 10 }}s / {{ summary?.multi_debounce_seconds ?? 120 }}s
+          </div>
+          <div class="cd2p-stat-sub">
+            Emby 洗版去重：{{ summary?.emby_check_enabled ? '已开启' : '未开启' }}
+          </div>
+        </div>
+      </div>
+
+      <v-alert
+        v-if="detail?.last_check?.message"
+        :type="detail.last_check.ok ? 'success' : 'warning'"
+        variant="tonal"
+        density="compact"
+        class="mb-4"
+      >
+        上次自检（{{ detail.last_check.checked_at || '-' }}）：{{ detail.last_check.message }}
+      </v-alert>
+
+      <!-- 延迟待投递队列 -->
+      <section v-if="delayedJobs.length > 0" class="cd2p-card">
+        <div class="cd2p-card-head">
+          <div>
+            <div class="cd2p-card-title">延迟待投递队列（{{ delayedJobs.length }}）</div>
+            <div class="cd2p-card-sub">到期自动重跑 Emby 洗版去重，再提交至 CloudDrive2</div>
+          </div>
+          <div class="d-flex ga-2">
+            <v-btn
+              size="x-small"
+              color="primary"
+              variant="tonal"
+              :disabled="actionBusy"
+              @click="runDelayedAction('flush_delayed')"
+            >
+              全部立即投递
+            </v-btn>
+            <v-btn
+              size="x-small"
+              color="error"
+              variant="text"
+              :disabled="actionBusy"
+              @click="runDelayedAction('cancel_delayed')"
+            >
+              全部取消
+            </v-btn>
+          </div>
+        </div>
+        <v-table density="compact" hover>
+          <thead>
+            <tr>
+              <th>CD2 源文件</th>
+              <th>延迟原因</th>
+              <th class="text-no-wrap">预计投递时间</th>
+              <th class="text-no-wrap">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in delayedJobs" :key="item.job_id">
+              <td class="cd2p-path">{{ item.source }}</td>
+              <td>{{ item.delay_reason }}</td>
+              <td class="text-no-wrap">{{ item.due_at }}（剩 {{ item.remaining_minutes }} 分）</td>
+              <td class="text-no-wrap">
+                <v-btn
+                  size="x-small"
+                  color="primary"
+                  variant="tonal"
+                  class="mr-1"
+                  :disabled="actionBusy"
+                  @click="runDelayedAction('flush_delayed', item.job_id)"
+                >
+                  立即投递
+                </v-btn>
+                <v-btn
+                  size="x-small"
+                  color="error"
+                  variant="text"
+                  :disabled="actionBusy"
+                  @click="runDelayedAction('cancel_delayed', item.job_id)"
+                >
+                  取消
+                </v-btn>
+              </td>
+            </tr>
+          </tbody>
+        </v-table>
+      </section>
+
+      <!-- 上传结果明细 -->
+      <section class="cd2p-card">
+        <div class="cd2p-card-head">
+          <div class="cd2p-card-title">MP 自动投递与上传结果</div>
+          <div class="cd2p-card-sub">自动回填秒传成功 / 流量上传 / 已跳过 / 上传失败</div>
+        </div>
+        <v-table v-if="uploadHistory.length > 0" density="compact" hover>
+          <thead>
+            <tr>
+              <th class="text-no-wrap">时间</th>
+              <th>CD2 源文件</th>
+              <th class="text-no-wrap">结果</th>
+              <th>详情</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(item, idx) in uploadHistory" :key="idx">
+              <td class="text-no-wrap">{{ item.time }}</td>
+              <td class="cd2p-path">{{ item.source }}</td>
+              <td class="text-no-wrap">
+                <v-chip
+                  size="x-small"
+                  variant="tonal"
+                  :color="statusColor(item.status, item.success)"
+                >
+                  {{ item.status || (item.success ? '成功' : '失败') }}
+                </v-chip>
+              </td>
+              <td>{{ item.detail }}</td>
+            </tr>
+          </tbody>
+        </v-table>
+        <div v-else class="cd2p-empty">暂无投递与上传记录</div>
+      </section>
+
+      <!-- CMS 触发历史 -->
+      <section class="cd2p-card">
+        <div class="cd2p-card-head">
+          <div class="cd2p-card-title">CMS 通知历史</div>
+          <div class="cd2p-card-sub">上传静默防抖完成后自动通知 CMS 执行整理与增量同步</div>
+        </div>
+        <v-table v-if="cmsHistory.length > 0" density="compact" hover>
+          <thead>
+            <tr>
+              <th class="text-no-wrap">时间</th>
+              <th class="text-no-wrap">方式</th>
+              <th class="text-no-wrap">文件数</th>
+              <th>样例路径</th>
+              <th class="text-no-wrap">结果</th>
+              <th>详情</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(item, idx) in cmsHistory" :key="idx">
+              <td class="text-no-wrap">{{ item.time }}</td>
+              <td class="text-no-wrap">{{ item.mode }}</td>
+              <td class="text-no-wrap">{{ item.file_count }}</td>
+              <td class="cd2p-path">{{ item.sample }}</td>
+              <td class="text-no-wrap">
+                <v-chip size="x-small" variant="tonal" :color="item.success ? 'success' : 'error'">
+                  {{ item.success ? '成功' : '失败' }}
+                </v-chip>
+              </td>
+              <td>{{ item.detail }}</td>
+            </tr>
+          </tbody>
+        </v-table>
+        <div v-else class="cd2p-empty">暂无 CMS 触发记录</div>
+      </section>
+    </main>
+  </div>
+</template>
+
+<style scoped>
+.cd2p-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 70vh;
+  max-height: 86vh;
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-on-surface));
+  overflow: hidden;
+}
+
+.cd2p-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 20px;
+  border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.cd2p-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.cd2p-logo {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  object-fit: cover;
+}
+
+.cd2p-breadcrumb {
+  font-size: 11px;
+  opacity: 0.6;
+}
+
+.cd2p-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.cd2p-title {
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.cd2p-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(var(--v-theme-primary), 0.12);
+  color: rgb(var(--v-theme-primary));
+}
+
+.cd2p-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cd2p-main {
+  padding: 18px 20px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.cd2p-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.cd2p-stat {
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-radius: 14px;
+  padding: 12px 14px;
+  background: rgba(var(--v-theme-on-surface), 0.015);
+}
+
+.cd2p-stat-label {
+  font-size: 12px;
+  opacity: 0.65;
+}
+
+.cd2p-stat-value {
+  font-size: 18px;
+  font-weight: 700;
+  margin-top: 4px;
+}
+
+.cd2p-stat-sub {
+  font-size: 11.5px;
+  opacity: 0.6;
+  margin-top: 2px;
+}
+
+.cd2p-card {
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-radius: 14px;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  background: rgb(var(--v-theme-surface));
+}
+
+.cd2p-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.cd2p-card-title {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.cd2p-card-sub {
+  font-size: 12px;
+  opacity: 0.62;
+}
+
+.cd2p-path {
+  font-size: 12px;
+  word-break: break-all;
+  max-width: 380px;
+}
+
+.cd2p-empty {
+  font-size: 13px;
+  opacity: 0.6;
+  text-align: center;
+  padding: 18px 0;
+}
+
+@media (max-width: 900px) {
+  .cd2p-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+</style>

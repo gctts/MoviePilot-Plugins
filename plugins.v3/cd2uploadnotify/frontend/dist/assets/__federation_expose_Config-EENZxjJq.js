@@ -1,6 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-
-const logoUrl = "data:image/png;base64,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";
+import { l as logoUrl, _ as _export_sfc } from './_plugin-vue_export-helper-Bn-dbJMk.js';
 
 const DEFAULT_PREFERRED_TEAMS = "MWeb,NGB,HiveWeb,HHWEB,HDSWEB,CHDWEB,ADWeb,NTb,FFans,OurTV,UBWEB,AY,CHD,CHDBits,HDSky,WiKi,OurBits,CMCT,CMCTV,BHDstudio,DreamHD,MTeam,Audies,ADE,BeiTai,SSD,PTer,LemonHD,DON,CtrlHD,SA89,D-Z0N3,FLUX,HDU,U2,QHstudio,UBits,HDHIVE,DBTV";
 const DEFAULT_UPLOAD_EXTENSIONS = "mp4,mkv,iso,avi,wmv,rmvb,flac,ts";
@@ -327,7 +326,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               alt: "洗版上传云盘",
               class: "cd2u-logo"
             }, null, 8, _hoisted_4),
-            _cache[39] || (_cache[39] = _createStaticVNode('<div class="cd2u-brand-meta" data-v-d53ae48a><div class="cd2u-breadcrumb" data-v-d53ae48a>MoviePilot › 插件</div><div class="cd2u-title-row" data-v-d53ae48a><span class="cd2u-title" data-v-d53ae48a>洗版上传云盘</span><span class="cd2u-badge" data-v-d53ae48a>v1.6.0</span></div></div>', 1))
+            _cache[39] || (_cache[39] = _createStaticVNode('<div class="cd2u-brand-meta" data-v-d3e5344a><div class="cd2u-breadcrumb" data-v-d3e5344a>MoviePilot › 插件</div><div class="cd2u-title-row" data-v-d3e5344a><span class="cd2u-title" data-v-d3e5344a>洗版上传云盘</span><span class="cd2u-badge" data-v-d3e5344a>v1.6.1</span></div></div>', 1))
           ]),
           _createElementVNode("div", _hoisted_5, [
             _createVNode(_component_v_btn, {
@@ -1125,14 +1124,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const _export_sfc = (sfc, props) => {
-  const target = sfc.__vccOpts || sfc;
-  for (const [key, val] of props) {
-    target[key] = val;
-  }
-  return target;
-};
-
-const Config = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-d53ae48a"]]);
+const Config = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-d3e5344a"]]);
 
 export { Config as default };

@@ -64,7 +64,7 @@ class CD2UploadNotify(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png"
     # 插件版本
-    plugin_version = "1.6.0"
+    plugin_version = "1.6.1"
     # 插件作者
     plugin_author = "gctts"
     # 作者主页
@@ -342,6 +342,13 @@ class CD2UploadNotify(_PluginBase):
                 "summary": "获取插件实时运行概况（供配置页右侧状态栏）",
             },
             {
+                "path": "/detail",
+                "endpoint": self.api_detail,
+                "auth": "bear",
+                "methods": ["GET"],
+                "summary": "获取插件详情页运行数据（含延迟队列、上传结果与 CMS 历史）",
+            },
+            {
                 "path": "/flush_delayed",
                 "endpoint": self.api_flush_delayed,
                 "auth": "bear",
@@ -388,6 +395,26 @@ class CD2UploadNotify(_PluginBase):
             "last_check_at": str(last_check.get("checked_at") or "") if isinstance(last_check, dict) else "",
         }
         return Response(success=True, message="ok", data=data)
+
+    def api_detail(self) -> Response:
+        summary_res = self.api_summary()
+        with self._lock:
+            uploader = self._uploader
+            last_check = self._last_check_result or self.get_data("last_check")
+        delayed_jobs = uploader.get_delayed_jobs_snapshot() if uploader is not None else []
+        upload_history = list(self.get_data("upload_history") or [])[:30]
+        cms_history = list(self.get_data("history") or [])[:30]
+        return Response(
+            success=True,
+            message="ok",
+            data={
+                "summary": summary_res.data or {},
+                "delayed_jobs": delayed_jobs,
+                "upload_history": upload_history,
+                "cms_history": cms_history,
+                "last_check": last_check if isinstance(last_check, dict) else None,
+            },
+        )
 
     def api_flush_delayed(
         self,
