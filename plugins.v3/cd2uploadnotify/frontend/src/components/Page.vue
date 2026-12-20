@@ -16,6 +16,7 @@ interface DelayedJobItem {
 
 interface UploadHistoryItem {
   time: string
+  finished_at?: string
   source: string
   dest_dir: string
   status: string
@@ -55,6 +56,7 @@ emit('layout', { maxWidth: '68rem' })
 
 const loading = ref(false)
 const actionBusy = ref(false)
+const activeLogTab = ref<'upload' | 'cms'>('upload')
 const feedback = ref<{ type: 'success' | 'error'; text: string } | null>(null)
 const detail = ref<DetailPayload | null>(null)
 
@@ -122,7 +124,7 @@ onMounted(() => {
           <div class="cd2p-breadcrumb">MoviePilot › 插件 › 运行详情</div>
           <div class="cd2p-title-row">
             <span class="cd2p-title">洗版上传云盘</span>
-            <span class="cd2p-badge">v1.6.1</span>
+            <span class="cd2p-badge">v1.6.2</span>
           </div>
         </div>
       </div>
@@ -271,74 +273,110 @@ onMounted(() => {
         </v-table>
       </section>
 
-      <!-- 上传结果明细 -->
+      <!-- 插件上传日志 / CMS 通知日志 切换卡片 -->
       <section class="cd2p-card">
         <div class="cd2p-card-head">
-          <div class="cd2p-card-title">MP 自动投递与上传结果</div>
-          <div class="cd2p-card-sub">自动回填秒传成功 / 流量上传 / 已跳过 / 上传失败</div>
+          <div class="cd2p-tab-bar" role="tablist" aria-label="日志视图切换">
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="activeLogTab === 'upload'"
+              class="cd2p-tab-btn"
+              :class="{ 'is-active': activeLogTab === 'upload' }"
+              @click="activeLogTab = 'upload'"
+            >
+              <span>MP 自动投递与上传结果</span>
+              <span class="cd2p-tab-count">{{ uploadHistory.length }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="activeLogTab === 'cms'"
+              class="cd2p-tab-btn"
+              :class="{ 'is-active': activeLogTab === 'cms' }"
+              @click="activeLogTab = 'cms'"
+            >
+              <span>CMS 通知日志</span>
+              <span class="cd2p-tab-count">{{ cmsHistory.length }}</span>
+            </button>
+          </div>
+          <div class="cd2p-card-sub">
+            {{
+              activeLogTab === 'upload'
+                ? '自动回填秒传成功 / 流量上传 / 已跳过 / 上传失败'
+                : '上传静默防抖完成后自动通知 CMS 执行整理与增量同步'
+            }}
+          </div>
         </div>
-        <v-table v-if="uploadHistory.length > 0" density="compact" hover>
-          <thead>
-            <tr>
-              <th class="text-no-wrap">时间</th>
-              <th>CD2 源文件</th>
-              <th class="text-no-wrap">结果</th>
-              <th>详情</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(item, idx) in uploadHistory" :key="idx">
-              <td class="text-no-wrap">{{ item.time }}</td>
-              <td class="cd2p-path">{{ item.source }}</td>
-              <td class="text-no-wrap">
-                <v-chip
-                  size="x-small"
-                  variant="tonal"
-                  :color="statusColor(item.status, item.success)"
-                >
-                  {{ item.status || (item.success ? '成功' : '失败') }}
-                </v-chip>
-              </td>
-              <td>{{ item.detail }}</td>
-            </tr>
-          </tbody>
-        </v-table>
-        <div v-else class="cd2p-empty">暂无投递与上传记录</div>
-      </section>
 
-      <!-- CMS 触发历史 -->
-      <section class="cd2p-card">
-        <div class="cd2p-card-head">
-          <div class="cd2p-card-title">CMS 通知历史</div>
-          <div class="cd2p-card-sub">上传静默防抖完成后自动通知 CMS 执行整理与增量同步</div>
-        </div>
-        <v-table v-if="cmsHistory.length > 0" density="compact" hover>
-          <thead>
-            <tr>
-              <th class="text-no-wrap">时间</th>
-              <th class="text-no-wrap">方式</th>
-              <th class="text-no-wrap">文件数</th>
-              <th>样例路径</th>
-              <th class="text-no-wrap">结果</th>
-              <th>详情</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(item, idx) in cmsHistory" :key="idx">
-              <td class="text-no-wrap">{{ item.time }}</td>
-              <td class="text-no-wrap">{{ item.mode }}</td>
-              <td class="text-no-wrap">{{ item.file_count }}</td>
-              <td class="cd2p-path">{{ item.sample }}</td>
-              <td class="text-no-wrap">
-                <v-chip size="x-small" variant="tonal" :color="item.success ? 'success' : 'error'">
-                  {{ item.success ? '成功' : '失败' }}
-                </v-chip>
-              </td>
-              <td>{{ item.detail }}</td>
-            </tr>
-          </tbody>
-        </v-table>
-        <div v-else class="cd2p-empty">暂无 CMS 触发记录</div>
+        <template v-if="activeLogTab === 'upload'">
+          <v-table v-if="uploadHistory.length > 0" density="compact" hover>
+            <thead>
+              <tr>
+                <th class="text-no-wrap">时间（投递 / 完成）</th>
+                <th>CD2 源文件</th>
+                <th class="text-no-wrap">结果</th>
+                <th>详情</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(item, idx) in uploadHistory" :key="idx">
+                <td class="text-no-wrap">
+                  <div>{{ item.time }}</div>
+                  <div v-if="item.finished_at" class="cd2p-time-sub">
+                    完成 {{ item.finished_at }}
+                  </div>
+                </td>
+                <td class="cd2p-path">{{ item.source }}</td>
+                <td class="text-no-wrap">
+                  <v-chip
+                    size="x-small"
+                    variant="tonal"
+                    :color="statusColor(item.status, item.success)"
+                  >
+                    {{ item.status || (item.success ? '成功' : '失败') }}
+                  </v-chip>
+                </td>
+                <td>{{ item.detail }}</td>
+              </tr>
+            </tbody>
+          </v-table>
+          <div v-else class="cd2p-empty">暂无投递与上传记录</div>
+        </template>
+
+        <template v-else>
+          <v-table v-if="cmsHistory.length > 0" density="compact" hover>
+            <thead>
+              <tr>
+                <th class="text-no-wrap">时间</th>
+                <th class="text-no-wrap">方式</th>
+                <th class="text-no-wrap">文件数</th>
+                <th>样例路径</th>
+                <th class="text-no-wrap">结果</th>
+                <th>详情</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(item, idx) in cmsHistory" :key="idx">
+                <td class="text-no-wrap">{{ item.time }}</td>
+                <td class="text-no-wrap">{{ item.mode }}</td>
+                <td class="text-no-wrap">{{ item.file_count }}</td>
+                <td class="cd2p-path">{{ item.sample }}</td>
+                <td class="text-no-wrap">
+                  <v-chip
+                    size="x-small"
+                    variant="tonal"
+                    :color="item.success ? 'success' : 'error'"
+                  >
+                    {{ item.success ? '成功' : '失败' }}
+                  </v-chip>
+                </td>
+                <td>{{ item.detail }}</td>
+              </tr>
+            </tbody>
+          </v-table>
+          <div v-else class="cd2p-empty">暂无 CMS 触发记录</div>
+        </template>
       </section>
     </main>
   </div>
@@ -474,6 +512,62 @@ onMounted(() => {
 .cd2p-card-sub {
   font-size: 12px;
   opacity: 0.62;
+}
+
+.cd2p-tab-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(var(--v-theme-on-surface), 0.05);
+}
+
+.cd2p-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: rgb(var(--v-theme-on-surface));
+  font-size: 13px;
+  font-weight: 600;
+  opacity: 0.68;
+  cursor: pointer;
+  transition: all 0.16s ease;
+  white-space: nowrap;
+}
+
+.cd2p-tab-btn:hover {
+  opacity: 0.95;
+}
+
+.cd2p-tab-btn.is-active {
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-primary));
+  opacity: 1;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.cd2p-tab-count {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(var(--v-theme-on-surface), 0.08);
+}
+
+.cd2p-tab-btn.is-active .cd2p-tab-count {
+  background: rgba(var(--v-theme-primary), 0.12);
+  color: rgb(var(--v-theme-primary));
+}
+
+.cd2p-time-sub {
+  font-size: 11px;
+  opacity: 0.6;
+  margin-top: 2px;
 }
 
 .cd2p-path {

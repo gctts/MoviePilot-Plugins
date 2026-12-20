@@ -3,7 +3,7 @@ import { l as logoUrl, _ as _export_sfc } from './_plugin-vue_export-helper-Bn-d
 
 const {defineComponent:_defineComponent} = await importShared('vue');
 
-const {unref:_unref,createElementVNode:_createElementVNode,createTextVNode:_createTextVNode,resolveComponent:_resolveComponent,withCtx:_withCtx,createVNode:_createVNode,toDisplayString:_toDisplayString,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,renderList:_renderList,Fragment:_Fragment,createElementBlock:_createElementBlock} = await importShared('vue');
+const {unref:_unref,createElementVNode:_createElementVNode,createTextVNode:_createTextVNode,resolveComponent:_resolveComponent,withCtx:_withCtx,createVNode:_createVNode,toDisplayString:_toDisplayString,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,renderList:_renderList,Fragment:_Fragment,createElementBlock:_createElementBlock,normalizeClass:_normalizeClass} = await importShared('vue');
 
 const _hoisted_1 = { class: "cd2p-shell" };
 const _hoisted_2 = { class: "cd2p-header" };
@@ -35,20 +35,34 @@ const _hoisted_24 = { class: "cd2p-path" };
 const _hoisted_25 = { class: "text-no-wrap" };
 const _hoisted_26 = { class: "text-no-wrap" };
 const _hoisted_27 = { class: "cd2p-card" };
-const _hoisted_28 = { class: "text-no-wrap" };
-const _hoisted_29 = { class: "cd2p-path" };
-const _hoisted_30 = { class: "text-no-wrap" };
-const _hoisted_31 = {
+const _hoisted_28 = { class: "cd2p-card-head" };
+const _hoisted_29 = {
+  class: "cd2p-tab-bar",
+  role: "tablist",
+  "aria-label": "日志视图切换"
+};
+const _hoisted_30 = ["aria-selected"];
+const _hoisted_31 = { class: "cd2p-tab-count" };
+const _hoisted_32 = ["aria-selected"];
+const _hoisted_33 = { class: "cd2p-tab-count" };
+const _hoisted_34 = { class: "cd2p-card-sub" };
+const _hoisted_35 = { class: "text-no-wrap" };
+const _hoisted_36 = {
+  key: 0,
+  class: "cd2p-time-sub"
+};
+const _hoisted_37 = { class: "cd2p-path" };
+const _hoisted_38 = { class: "text-no-wrap" };
+const _hoisted_39 = {
   key: 1,
   class: "cd2p-empty"
 };
-const _hoisted_32 = { class: "cd2p-card" };
-const _hoisted_33 = { class: "text-no-wrap" };
-const _hoisted_34 = { class: "text-no-wrap" };
-const _hoisted_35 = { class: "text-no-wrap" };
-const _hoisted_36 = { class: "cd2p-path" };
-const _hoisted_37 = { class: "text-no-wrap" };
-const _hoisted_38 = {
+const _hoisted_40 = { class: "text-no-wrap" };
+const _hoisted_41 = { class: "text-no-wrap" };
+const _hoisted_42 = { class: "text-no-wrap" };
+const _hoisted_43 = { class: "cd2p-path" };
+const _hoisted_44 = { class: "text-no-wrap" };
+const _hoisted_45 = {
   key: 1,
   class: "cd2p-empty"
 };
@@ -66,6 +80,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
     emit("layout", { maxWidth: "68rem" });
     const loading = ref(false);
     const actionBusy = ref(false);
+    const activeLogTab = ref("upload");
     const feedback = ref(null);
     const detail = ref(null);
     const summary = computed(() => detail.value?.summary ?? null);
@@ -130,11 +145,11 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               alt: "洗版上传云盘",
               class: "cd2p-logo"
             }, null, 8, _hoisted_4),
-            _cache[5] || (_cache[5] = _createElementVNode("div", null, [
+            _cache[7] || (_cache[7] = _createElementVNode("div", null, [
               _createElementVNode("div", { class: "cd2p-breadcrumb" }, "MoviePilot › 插件 › 运行详情"),
               _createElementVNode("div", { class: "cd2p-title-row" }, [
                 _createElementVNode("span", { class: "cd2p-title" }, "洗版上传云盘"),
-                _createElementVNode("span", { class: "cd2p-badge" }, "v1.6.1")
+                _createElementVNode("span", { class: "cd2p-badge" }, "v1.6.2")
               ])
             ], -1))
           ]),
@@ -147,7 +162,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               loading: loading.value,
               onClick: fetchDetail
             }, {
-              default: _withCtx(() => [..._cache[6] || (_cache[6] = [
+              default: _withCtx(() => [..._cache[8] || (_cache[8] = [
                 _createTextVNode(" 刷新 ", -1)
               ])]),
               _: 1
@@ -158,7 +173,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               "prepend-icon": "mdi-cog-outline",
               onClick: _cache[0] || (_cache[0] = ($event) => emit("switch"))
             }, {
-              default: _withCtx(() => [..._cache[7] || (_cache[7] = [
+              default: _withCtx(() => [..._cache[9] || (_cache[9] = [
                 _createTextVNode(" 插件配置 ", -1)
               ])]),
               _: 1
@@ -169,7 +184,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               "prepend-icon": "mdi-close",
               onClick: _cache[1] || (_cache[1] = ($event) => emit("close"))
             }, {
-              default: _withCtx(() => [..._cache[8] || (_cache[8] = [
+              default: _withCtx(() => [..._cache[10] || (_cache[10] = [
                 _createTextVNode(" 关闭 ", -1)
               ])]),
               _: 1
@@ -193,22 +208,22 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
           }, 8, ["type"])) : _createCommentVNode("", true),
           _createElementVNode("div", _hoisted_7, [
             _createElementVNode("div", _hoisted_8, [
-              _cache[9] || (_cache[9] = _createElementVNode("div", { class: "cd2p-stat-label" }, "监控模式", -1)),
+              _cache[11] || (_cache[11] = _createElementVNode("div", { class: "cd2p-stat-label" }, "监控模式", -1)),
               _createElementVNode("div", _hoisted_9, _toDisplayString(summary.value?.mode || "读取中…"), 1),
               _createElementVNode("div", _hoisted_10, _toDisplayString(summary.value?.auth_mode || "-"), 1)
             ]),
             _createElementVNode("div", _hoisted_11, [
-              _cache[10] || (_cache[10] = _createElementVNode("div", { class: "cd2p-stat-label" }, "活跃上传任务", -1)),
+              _cache[12] || (_cache[12] = _createElementVNode("div", { class: "cd2p-stat-label" }, "活跃上传任务", -1)),
               _createElementVNode("div", _hoisted_12, _toDisplayString(summary.value?.active_count ?? 0), 1),
               _createElementVNode("div", _hoisted_13, "待通知文件 " + _toDisplayString(summary.value?.pending_count ?? 0) + " 个", 1)
             ]),
             _createElementVNode("div", _hoisted_14, [
-              _cache[11] || (_cache[11] = _createElementVNode("div", { class: "cd2p-stat-label" }, "延迟待投递", -1)),
+              _cache[13] || (_cache[13] = _createElementVNode("div", { class: "cd2p-stat-label" }, "延迟待投递", -1)),
               _createElementVNode("div", _hoisted_15, _toDisplayString(summary.value?.delayed_count ?? 0), 1),
               _createElementVNode("div", _hoisted_16, "即时队列 " + _toDisplayString(summary.value?.queue_size ?? 0) + " 个", 1)
             ]),
             _createElementVNode("div", _hoisted_17, [
-              _cache[12] || (_cache[12] = _createElementVNode("div", { class: "cd2p-stat-label" }, "防抖与洗版", -1)),
+              _cache[14] || (_cache[14] = _createElementVNode("div", { class: "cd2p-stat-label" }, "防抖与洗版", -1)),
               _createElementVNode("div", _hoisted_18, _toDisplayString(summary.value?.debounce_seconds ?? 10) + "s / " + _toDisplayString(summary.value?.multi_debounce_seconds ?? 120) + "s ", 1),
               _createElementVNode("div", _hoisted_19, " Emby 洗版去重：" + _toDisplayString(summary.value?.emby_check_enabled ? "已开启" : "未开启"), 1)
             ])
@@ -229,7 +244,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             _createElementVNode("div", _hoisted_21, [
               _createElementVNode("div", null, [
                 _createElementVNode("div", _hoisted_22, "延迟待投递队列（" + _toDisplayString(delayedJobs.value.length) + "）", 1),
-                _cache[13] || (_cache[13] = _createElementVNode("div", { class: "cd2p-card-sub" }, "到期自动重跑 Emby 洗版去重，再提交至 CloudDrive2", -1))
+                _cache[15] || (_cache[15] = _createElementVNode("div", { class: "cd2p-card-sub" }, "到期自动重跑 Emby 洗版去重，再提交至 CloudDrive2", -1))
               ]),
               _createElementVNode("div", _hoisted_23, [
                 _createVNode(_component_v_btn, {
@@ -239,7 +254,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   disabled: actionBusy.value,
                   onClick: _cache[3] || (_cache[3] = ($event) => runDelayedAction("flush_delayed"))
                 }, {
-                  default: _withCtx(() => [..._cache[14] || (_cache[14] = [
+                  default: _withCtx(() => [..._cache[16] || (_cache[16] = [
                     _createTextVNode(" 全部立即投递 ", -1)
                   ])]),
                   _: 1
@@ -251,7 +266,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   disabled: actionBusy.value,
                   onClick: _cache[4] || (_cache[4] = ($event) => runDelayedAction("cancel_delayed"))
                 }, {
-                  default: _withCtx(() => [..._cache[15] || (_cache[15] = [
+                  default: _withCtx(() => [..._cache[17] || (_cache[17] = [
                     _createTextVNode(" 全部取消 ", -1)
                   ])]),
                   _: 1
@@ -263,7 +278,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               hover: ""
             }, {
               default: _withCtx(() => [
-                _cache[18] || (_cache[18] = _createElementVNode("thead", null, [
+                _cache[20] || (_cache[20] = _createElementVNode("thead", null, [
                   _createElementVNode("tr", null, [
                     _createElementVNode("th", null, "CD2 源文件"),
                     _createElementVNode("th", null, "延迟原因"),
@@ -288,7 +303,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                           disabled: actionBusy.value,
                           onClick: ($event) => runDelayedAction("flush_delayed", item.job_id)
                         }, {
-                          default: _withCtx(() => [..._cache[16] || (_cache[16] = [
+                          default: _withCtx(() => [..._cache[18] || (_cache[18] = [
                             _createTextVNode(" 立即投递 ", -1)
                           ])]),
                           _: 1
@@ -300,7 +315,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                           disabled: actionBusy.value,
                           onClick: ($event) => runDelayedAction("cancel_delayed", item.job_id)
                         }, {
-                          default: _withCtx(() => [..._cache[17] || (_cache[17] = [
+                          default: _withCtx(() => [..._cache[19] || (_cache[19] = [
                             _createTextVNode(" 取消 ", -1)
                           ])]),
                           _: 1
@@ -314,96 +329,117 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             })
           ])) : _createCommentVNode("", true),
           _createElementVNode("section", _hoisted_27, [
-            _cache[20] || (_cache[20] = _createElementVNode("div", { class: "cd2p-card-head" }, [
-              _createElementVNode("div", { class: "cd2p-card-title" }, "MP 自动投递与上传结果"),
-              _createElementVNode("div", { class: "cd2p-card-sub" }, "自动回填秒传成功 / 流量上传 / 已跳过 / 上传失败")
-            ], -1)),
-            uploadHistory.value.length > 0 ? (_openBlock(), _createBlock(_component_v_table, {
-              key: 0,
-              density: "compact",
-              hover: ""
-            }, {
-              default: _withCtx(() => [
-                _cache[19] || (_cache[19] = _createElementVNode("thead", null, [
-                  _createElementVNode("tr", null, [
-                    _createElementVNode("th", { class: "text-no-wrap" }, "时间"),
-                    _createElementVNode("th", null, "CD2 源文件"),
-                    _createElementVNode("th", { class: "text-no-wrap" }, "结果"),
-                    _createElementVNode("th", null, "详情")
-                  ])
-                ], -1)),
-                _createElementVNode("tbody", null, [
-                  (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(uploadHistory.value, (item, idx) => {
-                    return _openBlock(), _createElementBlock("tr", { key: idx }, [
-                      _createElementVNode("td", _hoisted_28, _toDisplayString(item.time), 1),
-                      _createElementVNode("td", _hoisted_29, _toDisplayString(item.source), 1),
-                      _createElementVNode("td", _hoisted_30, [
-                        _createVNode(_component_v_chip, {
-                          size: "x-small",
-                          variant: "tonal",
-                          color: statusColor(item.status, item.success)
-                        }, {
-                          default: _withCtx(() => [
-                            _createTextVNode(_toDisplayString(item.status || (item.success ? "成功" : "失败")), 1)
-                          ]),
-                          _: 2
-                        }, 1032, ["color"])
-                      ]),
-                      _createElementVNode("td", null, _toDisplayString(item.detail), 1)
-                    ]);
-                  }), 128))
-                ])
+            _createElementVNode("div", _hoisted_28, [
+              _createElementVNode("div", _hoisted_29, [
+                _createElementVNode("button", {
+                  type: "button",
+                  role: "tab",
+                  "aria-selected": activeLogTab.value === "upload",
+                  class: _normalizeClass(["cd2p-tab-btn", { "is-active": activeLogTab.value === "upload" }]),
+                  onClick: _cache[5] || (_cache[5] = ($event) => activeLogTab.value = "upload")
+                }, [
+                  _cache[21] || (_cache[21] = _createElementVNode("span", null, "MP 自动投递与上传结果", -1)),
+                  _createElementVNode("span", _hoisted_31, _toDisplayString(uploadHistory.value.length), 1)
+                ], 10, _hoisted_30),
+                _createElementVNode("button", {
+                  type: "button",
+                  role: "tab",
+                  "aria-selected": activeLogTab.value === "cms",
+                  class: _normalizeClass(["cd2p-tab-btn", { "is-active": activeLogTab.value === "cms" }]),
+                  onClick: _cache[6] || (_cache[6] = ($event) => activeLogTab.value = "cms")
+                }, [
+                  _cache[22] || (_cache[22] = _createElementVNode("span", null, "CMS 通知日志", -1)),
+                  _createElementVNode("span", _hoisted_33, _toDisplayString(cmsHistory.value.length), 1)
+                ], 10, _hoisted_32)
               ]),
-              _: 1
-            })) : (_openBlock(), _createElementBlock("div", _hoisted_31, "暂无投递与上传记录"))
-          ]),
-          _createElementVNode("section", _hoisted_32, [
-            _cache[22] || (_cache[22] = _createElementVNode("div", { class: "cd2p-card-head" }, [
-              _createElementVNode("div", { class: "cd2p-card-title" }, "CMS 通知历史"),
-              _createElementVNode("div", { class: "cd2p-card-sub" }, "上传静默防抖完成后自动通知 CMS 执行整理与增量同步")
-            ], -1)),
-            cmsHistory.value.length > 0 ? (_openBlock(), _createBlock(_component_v_table, {
-              key: 0,
-              density: "compact",
-              hover: ""
-            }, {
-              default: _withCtx(() => [
-                _cache[21] || (_cache[21] = _createElementVNode("thead", null, [
-                  _createElementVNode("tr", null, [
-                    _createElementVNode("th", { class: "text-no-wrap" }, "时间"),
-                    _createElementVNode("th", { class: "text-no-wrap" }, "方式"),
-                    _createElementVNode("th", { class: "text-no-wrap" }, "文件数"),
-                    _createElementVNode("th", null, "样例路径"),
-                    _createElementVNode("th", { class: "text-no-wrap" }, "结果"),
-                    _createElementVNode("th", null, "详情")
+              _createElementVNode("div", _hoisted_34, _toDisplayString(activeLogTab.value === "upload" ? "自动回填秒传成功 / 流量上传 / 已跳过 / 上传失败" : "上传静默防抖完成后自动通知 CMS 执行整理与增量同步"), 1)
+            ]),
+            activeLogTab.value === "upload" ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
+              uploadHistory.value.length > 0 ? (_openBlock(), _createBlock(_component_v_table, {
+                key: 0,
+                density: "compact",
+                hover: ""
+              }, {
+                default: _withCtx(() => [
+                  _cache[23] || (_cache[23] = _createElementVNode("thead", null, [
+                    _createElementVNode("tr", null, [
+                      _createElementVNode("th", { class: "text-no-wrap" }, "时间（投递 / 完成）"),
+                      _createElementVNode("th", null, "CD2 源文件"),
+                      _createElementVNode("th", { class: "text-no-wrap" }, "结果"),
+                      _createElementVNode("th", null, "详情")
+                    ])
+                  ], -1)),
+                  _createElementVNode("tbody", null, [
+                    (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(uploadHistory.value, (item, idx) => {
+                      return _openBlock(), _createElementBlock("tr", { key: idx }, [
+                        _createElementVNode("td", _hoisted_35, [
+                          _createElementVNode("div", null, _toDisplayString(item.time), 1),
+                          item.finished_at ? (_openBlock(), _createElementBlock("div", _hoisted_36, " 完成 " + _toDisplayString(item.finished_at), 1)) : _createCommentVNode("", true)
+                        ]),
+                        _createElementVNode("td", _hoisted_37, _toDisplayString(item.source), 1),
+                        _createElementVNode("td", _hoisted_38, [
+                          _createVNode(_component_v_chip, {
+                            size: "x-small",
+                            variant: "tonal",
+                            color: statusColor(item.status, item.success)
+                          }, {
+                            default: _withCtx(() => [
+                              _createTextVNode(_toDisplayString(item.status || (item.success ? "成功" : "失败")), 1)
+                            ]),
+                            _: 2
+                          }, 1032, ["color"])
+                        ]),
+                        _createElementVNode("td", null, _toDisplayString(item.detail), 1)
+                      ]);
+                    }), 128))
                   ])
-                ], -1)),
-                _createElementVNode("tbody", null, [
-                  (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(cmsHistory.value, (item, idx) => {
-                    return _openBlock(), _createElementBlock("tr", { key: idx }, [
-                      _createElementVNode("td", _hoisted_33, _toDisplayString(item.time), 1),
-                      _createElementVNode("td", _hoisted_34, _toDisplayString(item.mode), 1),
-                      _createElementVNode("td", _hoisted_35, _toDisplayString(item.file_count), 1),
-                      _createElementVNode("td", _hoisted_36, _toDisplayString(item.sample), 1),
-                      _createElementVNode("td", _hoisted_37, [
-                        _createVNode(_component_v_chip, {
-                          size: "x-small",
-                          variant: "tonal",
-                          color: item.success ? "success" : "error"
-                        }, {
-                          default: _withCtx(() => [
-                            _createTextVNode(_toDisplayString(item.success ? "成功" : "失败"), 1)
-                          ]),
-                          _: 2
-                        }, 1032, ["color"])
-                      ]),
-                      _createElementVNode("td", null, _toDisplayString(item.detail), 1)
-                    ]);
-                  }), 128))
-                ])
-              ]),
-              _: 1
-            })) : (_openBlock(), _createElementBlock("div", _hoisted_38, "暂无 CMS 触发记录"))
+                ]),
+                _: 1
+              })) : (_openBlock(), _createElementBlock("div", _hoisted_39, "暂无投递与上传记录"))
+            ], 64)) : (_openBlock(), _createElementBlock(_Fragment, { key: 1 }, [
+              cmsHistory.value.length > 0 ? (_openBlock(), _createBlock(_component_v_table, {
+                key: 0,
+                density: "compact",
+                hover: ""
+              }, {
+                default: _withCtx(() => [
+                  _cache[24] || (_cache[24] = _createElementVNode("thead", null, [
+                    _createElementVNode("tr", null, [
+                      _createElementVNode("th", { class: "text-no-wrap" }, "时间"),
+                      _createElementVNode("th", { class: "text-no-wrap" }, "方式"),
+                      _createElementVNode("th", { class: "text-no-wrap" }, "文件数"),
+                      _createElementVNode("th", null, "样例路径"),
+                      _createElementVNode("th", { class: "text-no-wrap" }, "结果"),
+                      _createElementVNode("th", null, "详情")
+                    ])
+                  ], -1)),
+                  _createElementVNode("tbody", null, [
+                    (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(cmsHistory.value, (item, idx) => {
+                      return _openBlock(), _createElementBlock("tr", { key: idx }, [
+                        _createElementVNode("td", _hoisted_40, _toDisplayString(item.time), 1),
+                        _createElementVNode("td", _hoisted_41, _toDisplayString(item.mode), 1),
+                        _createElementVNode("td", _hoisted_42, _toDisplayString(item.file_count), 1),
+                        _createElementVNode("td", _hoisted_43, _toDisplayString(item.sample), 1),
+                        _createElementVNode("td", _hoisted_44, [
+                          _createVNode(_component_v_chip, {
+                            size: "x-small",
+                            variant: "tonal",
+                            color: item.success ? "success" : "error"
+                          }, {
+                            default: _withCtx(() => [
+                              _createTextVNode(_toDisplayString(item.success ? "成功" : "失败"), 1)
+                            ]),
+                            _: 2
+                          }, 1032, ["color"])
+                        ]),
+                        _createElementVNode("td", null, _toDisplayString(item.detail), 1)
+                      ]);
+                    }), 128))
+                  ])
+                ]),
+                _: 1
+              })) : (_openBlock(), _createElementBlock("div", _hoisted_45, "暂无 CMS 触发记录"))
+            ], 64))
           ])
         ])
       ]);
@@ -411,6 +447,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-2bce625b"]]);
+const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-3d251bae"]]);
 
 export { Page as default };

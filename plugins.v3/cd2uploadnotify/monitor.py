@@ -684,6 +684,9 @@ class UploadDebounceTracker:
 
         now = self._clock()
         with self._lock:
+            # 若同一目标路径已由 UploadFileInfo 记录为完成，忽略重复的目录变更推送，避免重置静默防抖计时器
+            if target in self._completed_files.values():
+                return False
             self._completed_files[f"fs:{target}"] = target
             self._auto_upgrade_multi_if_needed()
             self._last_activity_ts = now
@@ -1399,6 +1402,7 @@ class CloudDriveUploadMonitor:
                 "last_error": self._last_error,
                 "watch_dirs": list(self._config.watch_dirs),
                 "debounce_seconds": self._config.debounce_seconds,
+                "multi_debounce_seconds": self._config.multi_debounce_seconds,
                 "only_backup": self._config.only_backup,
                 "watch_fs_change": self._config.watch_fs_change,
             }

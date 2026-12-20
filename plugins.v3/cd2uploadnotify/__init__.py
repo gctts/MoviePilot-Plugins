@@ -596,14 +596,17 @@ class CD2UploadNotify(_PluginBase):
                         entry["status"] = outcome.status
                         entry["success"] = is_ok
                         entry["detail"] = outcome.detail
+                        entry["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                         updated = True
                         break
 
                 if not updated:
+                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     history.insert(
                         0,
                         {
-                            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "time": now_str,
+                            "finished_at": now_str,
                             "source": target_name,
                             "dest_dir": target_dir,
                             "dest_file": target_norm,

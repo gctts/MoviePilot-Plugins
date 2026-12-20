@@ -1,93 +1,15 @@
 {
-  "ChildrenScraper": {
-    "name": "儿童刮削",
-    "description": "监控儿童剧，按配置硬链接入库，可选 PG数据库、TMDB、好学获取封面和简介。",
-    "labels": "刮削",
-    "version": "1.0.0",
-    "icon": "Amule_B.png",
-    "author": "gctts",
-    "level": 1,
-    "release": true,
-    "history": {
-      "v1.0.0": "按插件配置硬链接入库，不走 MoviePilot 转移分类；支持勾选 PG数据库、TMDB、好学作为刮削来源；支持双向删除联动、qB多选记录删除、媒体库刷新和入库通知。"
-    },
-    "system_version": ">=3.0.0"
-  },
-  "ShortPlayMonitorCustom": {
-    "name": "短剧刮削",
-    "description": "监控短剧，可选 TMDB、PTerClub、织梦获取封面和简介，支持双向删除联动。",
-    "labels": "刮削",
-    "version": "1.2.0",
-    "icon": "movie.png",
-    "author": "gctts",
-    "level": 1,
-    "release": true,
-    "history": {
-      "v1.2.0": "新增 TMDB 刮削支持，支持可配置的刮削源优先级（TMDB、PTerClub、织梦），默认优先 TMDB。",
-      "v1.1.0": "新增站点简介写入NFO和入库通知简介；支持qB多选记录删除、媒体库刷新、站点封面链接通知。",
-      "v1.0.0": "禁用TMDB，仅使用PTerClub、织梦检索封面；支持双向删除联动。"
-    },
-    "system_version": ">=3.0.0"
-  },
-  "MediaServerMsg": {
-    "name": "媒体库服务器通知",
-    "description": "发送Emby/Jellyfin/Plex服务器的播放、入库等通知消息。",
-    "labels": "消息通知,媒体库",
-    "version": "2.1.5",
-    "icon": "mediaplay.png",
-    "author": "gctts",
-    "level": 1,
-    "release": true,
-    "history": {
-      "v2.1.5": "修复无 TMDB 信息时聚合通知季集乱序，统一按季号和集号数值排序，避免重复集号打断连续区间。",
-      "v2.1.4": "更新自用插件仓库的作者与市场展示信息。",
-      "v2.1.3": "修复Emby同一电视剧多集同时入库时被误判为重复消息、聚合通知只显示首集的问题。",
-      "v2.1.2": "媒体分类展示改用宿主统一分类 SDK，不再读取 legacy category.yaml。",
-      "v2.1.1": "停止时封闭Webhook并取消等待聚合任务；Timer回调超时会保留所有权供宿主重试。",
-      "v2.1.0": "适配 V3 SDK 导入规范。",
-      "v2.0.0": "V3 独立大版本。"
-    },
-    "system_version": ">=3.0.0"
-  },
-  "SubscribeAssistant": {
-    "name": "订阅助手",
-    "description": "多场景管理订阅，实现订阅种子删除以及自动待定、暂停和洗版。",
-    "labels": "订阅",
-    "version": "2.24",
-    "icon": "https://raw.githubusercontent.com/InfinityPacer/MoviePilot-Plugins/main/icons/subscribeassistant.png",
-    "author": "gctts",
-    "level": 1,
-    "release": true,
-    "history": {
-      "v2.24": "兼容新版 Transmission SDK 字段，避免订阅种子巡检读取异常。",
-      "v2.23": "适配主程序订阅进度刷新，统一洗版回填、完成和删种回滚口径。"
-    },
-    "system_version": ">=3.0.0"
-  },
-  "nodeseeksign": {
-    "name": "NodeSeek签到",
-    "description": "NodeSeek 自动签到插件。",
-    "labels": "站点",
-    "version": "2.1.0",
-    "icon": "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/Nodeseek_A.png",
-    "author": "gctts",
-    "level": 1,
-    "release": true,
-    "history": {
-      "v2.1.0": "NodeSeek论坛自动签到，支持随机奖励和自动重试功能。"
-    },
-    "system_version": ">=3.0.0"
-  },
   "CD2UploadNotify": {
     "name": "洗版上传云盘",
     "description": "MP 整理硬链接后按 Emby Cloud 洗版去重自动投递 CloudDrive2 上传（区分秒传成功/流量上传），上传完成智能静默防抖后通知 CMS 自动整理与增量同步。",
     "labels": "云盘,消息通知,STRM",
-    "version": "1.6.1",
+    "version": "1.6.2",
     "icon": "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png",
     "author": "gctts",
     "level": 1,
     "release": true,
     "history": {
+      "v1.6.2": "详情页日志区新增「MP 自动投递与上传结果 / CMS 通知日志」顶部标签切换（带数量角标），首屏即可切换查看 CMS 触发记录；上传结果回填真实完成时间（finished_at）；修复 FileSystemChange 对同路径已完成文件重复刷新静默计时器导致多等一轮防抖的问题，并补齐状态接口中的 multi_debounce_seconds。",
       "v1.6.1": "修复点击插件卡片打开详情页时因未暴露 `./Page` 联邦组件导致「组件加载错误」的问题；新增同样现代风格的 Vue 详情页（含状态概览卡、延迟待投递队列操作、上传结果彩色标签与 CMS 触发历史，配套 `GET /detail` 接口）。",
       "v1.6.0": "全面升级为三栏 Vue 现代配置界面（对齐订阅助手增强版风格）：左侧 6 个分类导航（全局运行 / CloudDrive2 / 自动上传 / 延迟上传 / Emby 洗版 / 监控与 CMS），中间分组卡片式表单，右侧实时运行节奏与概况栏（新增 GET /summary 接口），顶部栏集成「查看数据 / 保存修改（带未保存计数）/ 关闭」，并自适应深浅色主题与移动端。",
       "v1.5.0": "新增「延迟上传」队列（替换 MP 延迟下载，让本地立即入库观看、上传端等别人先传完再命中 115 秒传）：精确区分「真全集包」与连载「第13-14集 / 更新至14集」；支持仅新发布全集包 / 所有全集包 / 所有新发布资源 3 种模式及自定义延迟分钟数与新发布阈值；延迟队列持久化到插件数据库（重启不丢），到期自动重跑 Emby 洗版去重，详情页支持「立即投递 / 取消」。同时新增白名单误填 `p4` 漏 `m` 的启动告警。",
@@ -98,22 +20,6 @@
       "v1.1.0": "新增监听 MoviePilot 原生整理完成事件（TransferComplete），按多条路径映射规则与后缀白名单保留相对子目录结构，自动调用 CloudDrive2 原生 CopyFile 上传（优先 115 秒传，不能秒传走流量上传）；冲突策略支持跳过/覆盖/重命名可选，并在详情页展示投递记录。",
       "v1.0.1": "优化活跃上传期日志去重（不再刷屏）、放宽传输中兜底对账间隔至 15 秒并复用现有 gRPC 长连接；自动兼容去除误粘贴的 Bearer 前缀。",
       "v1.0.0": "支持 CloudDrive2 API 令牌离线本地认证与 gRPC 实时推送流监控（无推送权限时自动降级高频轮询）；支持指定目录过滤、防秒传漏检、默认 10 秒静默防抖与触发前队列复核，上传完成后通知 CMS 执行增量同步与自动整理。"
-    },
-    "system_version": ">=3.0.0"
-  },
-  "RemoveLink": {
-    "name": "清理硬链接",
-    "description": "监控目录内文件被删除时，同步删除监控目录内所有和它硬链接的文件，支持完整刮削/字幕清理与极空间 zfsv3 硬链接删除兼容。",
-    "labels": "文件整理,硬链接",
-    "version": "2.4.2",
-    "icon": "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/Ombi_A.png",
-    "author": "gctts",
-    "level": 1,
-    "release": false,
-    "history": {
-      "v2.4.2": "监控后端从 watchfiles 切换为 watchdog（原生 inotify 释放 Python GIL，彻底消除重启/重载期间 MP 假死、健康检查超时与定时任务顺延；异常时自动回退 PollingObserver）；完善 on_moved 对 .!qB 改名与目录重命名的处理。",
-      "v2.4.1": "init_plugin 改为异步后台启动目录监控与构建索引（0.01 秒返回，彻底解决占用 MP 全局插件变更锁导致无法保存其他插件的问题）；改用 os.scandir 建索引且扫描期不占 state_lock；stop_service 改为有界等待与代际号取消；关闭 release 标志消除回退安装警告。",
-      "v2.4.0": "基于官方 RemoveLink v2.3.3 适配 V3 仓库：新增极空间 zfsv3 硬链接删除残留兜底（unlinkat + 节点复检补删）；修复联动删除时刮削清理/删种事件/历史删除误传源路径而非硬链接路径的问题；扩展默认刮削文件后缀（含 clearlogo.png 等图片与常见字幕后缀，并支持自定义刮削后缀）；修复空目录向上清理时监控根目录 Path/str 比较失效问题。"
     },
     "system_version": ">=3.0.0"
   }

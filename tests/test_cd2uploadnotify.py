@@ -52,14 +52,19 @@ AutoUploadConfig = _uploader_mod.AutoUploadConfig
 CONFLICT_OVERWRITE = _uploader_mod.CONFLICT_OVERWRITE
 CONFLICT_SKIP = _uploader_mod.CONFLICT_SKIP
 CloudDriveCopyUploader = _uploader_mod.CloudDriveCopyUploader
+DEFAULT_UPLOAD_EXTENSIONS = _uploader_mod.DEFAULT_UPLOAD_EXTENSIONS
 DownloadBatchHintCache = _uploader_mod.DownloadBatchHintCache
 build_upload_job = _uploader_mod.build_upload_job
 classify_transfer_batch = _uploader_mod.classify_transfer_batch
 detect_multi_episode_source_dir = _uploader_mod.detect_multi_episode_source_dir
+evaluate_upload_delay = _uploader_mod.evaluate_upload_delay
 extract_local_transfer_paths = _uploader_mod.extract_local_transfer_paths
+is_disc_structure_path = _uploader_mod.is_disc_structure_path
+is_full_season_pack_from_meta = _uploader_mod.is_full_season_pack_from_meta
 is_multi_episode_from_meta = _uploader_mod.is_multi_episode_from_meta
 parse_extensions = _uploader_mod.parse_extensions
 parse_mapping_rules = _uploader_mod.parse_mapping_rules
+parse_pubdate_timestamp = _uploader_mod.parse_pubdate_timestamp
 
 CloudDriveUploadMonitor = _monitor_mod.CloudDriveUploadMonitor
 FS_CHANGE_CREATE = _monitor_mod.FS_CHANGE_CREATE
@@ -1204,6 +1209,257 @@ class TestEmbyCloudVersionCheck(unittest.TestCase):
         self.assertIn("耗时 40.0s", outcomes[1].detail)
         self.assertEqual(outcomes[2].status, "上传失败")
         self.assertIn("Reqwest timeout", outcomes[2].detail)
+
+
+class TestDiscStructureGuardAndTsWhitelist(unittest.TestCase):
+    def test_ts_default_and_bdmv_hard_block(self) -> None:
+        rules = parse_mapping_rules(
+            "/Media/Emby/电影|/Emby/电影|/459T/Cloud-Media-SynC/转存文件夹\n"
+            "/Media/Emby/电视剧|/Emby/电视剧|/459T/Cloud-Media-SynC/转存文件夹"
+        )
+        default_exts = parse_extensions(DEFAULT_UPLOAD_EXTENSIONS)
+        self.assertEqual(
+            default_exts,
+            {"mp4", "mkv", "iso", "avi", "wmv", "rmvb", "flac", "ts"},
+        )
+
+        # 1. 独立 .ts 与 .iso 单文件正常放行
+        ts_job = build_upload_job(
+            "/Media/Emby/电视剧/纪录片/春晚 (2026)/CCTV4K.2026.2160p.HDTV.H265.ts",
+            rules,
+            default_exts,
+        )
+        self.assertIsNotNone(ts_job)
+        self.assertEqual(
+            ts_job.cd2_source_path,
+            "/Emby/电视剧/纪录片/春晚 (2026)/CCTV4K.2026.2160p.HDTV.H265.ts",
+        )
+
+        iso_job = build_upload_job(
+            "/Media/Emby/电影/华语电影/功夫 (2026) {tmdbid=1272405}/功夫.BluRay.iso",
+            rules,
+            default_exts,
+        )
+        self.assertIsNotNone(iso_job)
+
+        # 2. 文件名仅含 BDMV 字样的 Remux 单文件不会被误伤
+        remux_job = build_upload_job(
+            "/Media/Emby/电影/欧美电影/沙丘 (2021)/Dune.2021.BDMV.Remux.2160p.mkv",
+            rules,
+            default_exts,
+        )
+        self.assertIsNotNone(remux_job)
+
+        # 3. BDMV / CERTIFICATE / VIDEO_TS 目录内文件一律硬拦截（即便白名单包含 m2ts/mkv/ts）
+        wide_exts = default_exts | {"m2ts", "vob", "bdmv"}
+        blocked_paths = [
+            "/Media/Emby/电影/欧美电影/沙丘 (2021)/BDMV/STREAM/00001.m2ts",
+            "/Media/Emby/电影/欧美电影/沙丘 (2021)/bdmv/STREAM/extra.mkv",
+            "/Media/Emby/电影/欧美电影/沙丘 (2021)/CERTIFICATE/backup/test.ts",
+            "/Media/Emby/电影/老电影 (1999)/VIDEO_TS/VTS_01_1.vob",
+            "/Media/Emby/电影/欧美电影/沙丘 (2021)/BDMV",
+        ]
+        for p in blocked_paths:
+            self.assertTrue(is_disc_structure_path(p), f"应识别为原盘目录: {p}")
+            self.assertIsNone(build_upload_job(p, rules, wide_exts), f"应硬拦截: {p}")
+
+        # 4. 不在 BDMV 目录内的独立 .m2ts，若用户自行加入白名单仍可正常放行
+        standalone_m2ts = build_upload_job(
+            "/Media/Emby/电影/演唱会/周杰伦 (2024)/Concert.2024.1080p.m2ts",
+            rules,
+            wide_exts,
+        )
+        self.assertIsNotNone(standalone_m2ts)
+
+
+class TestDelayedUploadForRapidUpload(unittest.TestCase):
+    def test_full_pack_excludes_ongoing_multi_episode_range(self) -> None:
+        # 憨憨风格：主标题只有 S01，副标题写 第13-14集 或 更新至14集 → 不是全集包！
+        ok_ongoing_1, _ = is_full_season_pack_from_meta(
+            "tv",
+            meta=SimpleNamespace(type="电视剧", begin_season=1, begin_episode=None, end_episode=None, episode_list=[]),
+            torrent_title="Liao.Zhai.S01.2026.2160p.WEB-DL-HHWEB",
+            torrent_desc="新聊斋 第13-14集 4K DV",
+        )
+        self.assertFalse(ok_ongoing_1)
+
+        ok_ongoing_2, _ = is_full_season_pack_from_meta(
+            "tv",
+            meta=SimpleNamespace(type="电视剧", begin_season=1, begin_episode=None, end_episode=None, episode_list=[]),
+            torrent_title="Liao.Zhai.S01.2026.2160p.WEB-DL-HHWEB",
+            torrent_desc="新聊斋 更新至14集",
+        )
+        self.assertFalse(ok_ongoing_2)
+
+        # 真全集包：明确标了 全24集 / Complete / 纯 S01 无单集标记
+        ok_full_1, _ = is_full_season_pack_from_meta(
+            "tv",
+            meta=SimpleNamespace(type="电视剧", begin_season=1, begin_episode=None, end_episode=None, episode_list=[]),
+            torrent_title="Show.S01.2026.Complete.2160p.WEB-DL",
+            torrent_desc="全24集",
+        )
+        self.assertTrue(ok_full_1)
+
+        ok_full_2, _ = is_full_season_pack_from_meta(
+            "tv",
+            meta=SimpleNamespace(type="电视剧", begin_season=1, begin_episode=None, end_episode=None, episode_list=[]),
+            torrent_title="Show.S01.2026.2160p.WEB-DL",
+            torrent_desc="某剧 第一季 4K",
+        )
+        self.assertTrue(ok_full_2)
+
+    def test_evaluate_delay_and_persistent_queue_lifecycle(self) -> None:
+        wall = FakeClock(1_800_000_000.0)
+        mono = FakeClock(100.0)
+        cache = DownloadBatchHintCache(clock=mono)
+
+        # 1. 新发布真全集包（1 小时前发布）
+        cache.record_download_added(
+            {
+                "hash": "hash_fresh_pack",
+                "context": {
+                    "media_info": {"type": "电视剧"},
+                    "meta_info": {"type": "电视剧", "begin_season": 1},
+                    "torrent_info": {
+                        "title": "NewShow.S01.Complete.2160p.WEB-DL",
+                        "description": "全20集",
+                        "pubdate": wall() - 3600.0,
+                    },
+                },
+            }
+        )
+        # 2. 老全集包（24 小时前发布）
+        cache.record_download_added(
+            {
+                "hash": "hash_old_pack",
+                "context": {
+                    "media_info": {"type": "电视剧"},
+                    "meta_info": {"type": "电视剧", "begin_season": 1},
+                    "torrent_info": {
+                        "title": "OldShow.S01.Complete.2160p.WEB-DL",
+                        "description": "全集",
+                        "pubdate": wall() - 24 * 3600.0,
+                    },
+                },
+            }
+        )
+        # 3. 新发布连载 第13-14集
+        cache.record_download_added(
+            {
+                "hash": "hash_ongoing",
+                "context": {
+                    "media_info": {"type": "电视剧"},
+                    "meta_info": {"type": "电视剧", "begin_season": 1},
+                    "torrent_info": {
+                        "title": "Liao.Zhai.S01.2026.2160p",
+                        "description": "新聊斋 第13-14集",
+                        "pubdate": wall() - 1800.0,
+                    },
+                },
+            }
+        )
+
+        cfg = AutoUploadConfig(
+            enabled=True,
+            mappings=parse_mapping_rules("/Media/Emby/电视剧|/Emby/电视剧|/459T/Cloud-Media-SynC/转存文件夹"),
+            extensions=parse_extensions("mp4,mkv"),
+            delay_upload_enabled=True,
+            delay_upload_mode="fresh_full_pack",
+            delay_upload_minutes=60,
+            delay_fresh_hours=6,
+        )
+
+        d_fresh, r_fresh = evaluate_upload_delay({"download_hash": "hash_fresh_pack"}, cfg, hint_cache=cache, wall_clock=wall)
+        self.assertEqual(d_fresh, 3600.0)
+        self.assertIn("新发布全集包", r_fresh)
+
+        d_old, _ = evaluate_upload_delay({"download_hash": "hash_old_pack"}, cfg, hint_cache=cache, wall_clock=wall)
+        self.assertEqual(d_old, 0.0)
+
+        d_ongoing, _ = evaluate_upload_delay({"download_hash": "hash_ongoing"}, cfg, hint_cache=cache, wall_clock=wall)
+        self.assertEqual(d_ongoing, 0.0)
+
+        # all_full_pack 模式也延迟老全集包
+        cfg.delay_upload_mode = "all_full_pack"
+        d_old2, _ = evaluate_upload_delay({"download_hash": "hash_old_pack"}, cfg, hint_cache=cache, wall_clock=wall)
+        self.assertEqual(d_old2, 3600.0)
+
+        # 持久化 + 重启恢复 + 到期提升 + 立即投递/取消
+        saved = []
+        up1 = CloudDriveCopyUploader(
+            MonitorConfig(host="127.0.0.1", port="19798", api_token="tok"),
+            cfg,
+            logging.getLogger("test"),
+            on_delayed_changed=lambda payload: saved.append(payload),
+            clock=mono,
+            wall_clock=wall,
+        )
+        cnt = up1.enqueue_local_paths(
+            ["/Media/Emby/电视剧/国产剧/新剧/Season 01/S01E01.mkv", "/Media/Emby/电视剧/国产剧/新剧/Season 01/S01E02.mkv"],
+            delay_seconds=3600.0,
+            delay_reason=r_fresh,
+        )
+        self.assertEqual(cnt, 2)
+        self.assertEqual(len(saved[-1]), 2)
+        self.assertEqual(up1.get_status()["delayed_count"], 2)
+        self.assertEqual(up1.get_status()["queue_size"], 0)
+
+        # 模拟 MP 重启：用新实例恢复
+        up2 = CloudDriveCopyUploader(
+            MonitorConfig(host="127.0.0.1", port="19798", api_token="tok"),
+            cfg,
+            logging.getLogger("test"),
+            on_delayed_changed=lambda payload: saved.append(payload),
+            clock=mono,
+            wall_clock=wall,
+        )
+        self.assertEqual(up2.load_delayed_jobs(saved[-1]), 2)
+        wall.advance(1800.0)
+        self.assertEqual(up2.promote_due_delayed_jobs(), 0)
+        self.assertEqual(up2.get_status()["delayed_count"], 2)
+
+        # 取消 1 个，再推进到 3600s 触发剩余 1 个自动进入投递队列
+        snap = up2.get_delayed_jobs_snapshot()
+        self.assertEqual(up2.cancel_delayed_jobs(snap[0]["job_id"]), 1)
+        wall.advance(1801.0)
+        self.assertEqual(up2.promote_due_delayed_jobs(), 1)
+        self.assertEqual(up2.get_status()["delayed_count"], 0)
+        self.assertEqual(up2.get_status()["queue_size"], 1)
+
+    def test_fs_change_skips_duplicate_completed_file(self) -> None:
+        clock = FakeClock()
+        tracker = UploadDebounceTracker(
+            watch_dirs=["/459T/Cloud-Media-SynC/转存文件夹"],
+            debounce_seconds=10,
+            multi_debounce_seconds=120,
+            watch_fs_change=True,
+            clock=clock,
+        )
+        dest = "/459T/Cloud-Media-SynC/转存文件夹/电视剧/测试剧/S01E01.mkv"
+        tracker.handle_upload_info("k1", dest, 5, "Finish")
+        # 60s 后收到同路径 FileSystemChange CREATE 事件，不应重置防抖计时器
+        clock.advance(60.0)
+        matched = tracker.handle_fs_change(0, False, dest)
+        self.assertFalse(matched)
+        self.assertTrue(tracker.ready_to_dispatch())
+
+        # 新路径仍正常触发
+        dest2 = "/459T/Cloud-Media-SynC/转存文件夹/电视剧/测试剧/S01E02.mkv"
+        self.assertTrue(tracker.handle_fs_change(0, False, dest2))
+        self.assertFalse(tracker.ready_to_dispatch())
+
+    def test_monitor_status_includes_multi_debounce_seconds(self) -> None:
+        cfg = MonitorConfig(
+            host="127.0.0.1",
+            port="19798",
+            api_token="tok",
+            debounce_seconds=15,
+            multi_debounce_seconds=180,
+        )
+        mon = CloudDriveUploadMonitor(cfg, lambda p: True, logging.getLogger("test"))
+        st = mon.get_status()
+        self.assertEqual(st["debounce_seconds"], 15)
+        self.assertEqual(st["multi_debounce_seconds"], 180)
 
 
 if __name__ == "__main__":
