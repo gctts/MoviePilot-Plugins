@@ -64,7 +64,7 @@ class CD2UploadNotify(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png"
     # 插件版本
-    plugin_version = "1.5.0"
+    plugin_version = "1.6.0"
     # 插件作者
     plugin_author = "gctts"
     # 作者主页
@@ -326,9 +326,21 @@ class CD2UploadNotify(_PluginBase):
         """本插件暂不注册远程斜杠命令。"""
         return []
 
+    @staticmethod
+    def get_render_mode() -> Tuple[str, str]:
+        """使用 Vue 模块联邦组件渲染三栏现代配置界面，构建产物随插件发布。"""
+        return "vue", "frontend/dist/assets"
+
     def get_api(self) -> List[Dict[str, Any]]:
-        """注册供详情页延迟队列按钮调用的接口。"""
+        """注册供 Vue 配置页与详情页延迟队列按钮调用的接口。"""
         return [
+            {
+                "path": "/summary",
+                "endpoint": self.api_summary,
+                "auth": "bear",
+                "methods": ["GET"],
+                "summary": "获取插件实时运行概况（供配置页右侧状态栏）",
+            },
             {
                 "path": "/flush_delayed",
                 "endpoint": self.api_flush_delayed,
@@ -344,6 +356,38 @@ class CD2UploadNotify(_PluginBase):
                 "summary": "取消延迟上传任务",
             },
         ]
+
+    def api_summary(self) -> Response:
+        with self._lock:
+            enabled = self._enabled
+            monitor = self._monitor
+            uploader = self._uploader
+            upload_cfg = self._upload_config
+            last_check = self._last_check_result or self.get_data("last_check") or {}
+
+        m_status = monitor.get_status() if monitor is not None else {}
+        u_status = uploader.get_status() if uploader is not None else {}
+        data = {
+            "enabled": enabled,
+            "mode": str(m_status.get("mode") or ("未启用" if not enabled else "启动中")),
+            "auth_mode": str(m_status.get("auth_mode") or "未配置"),
+            "active_count": int(m_status.get("active_count") or 0),
+            "pending_count": int(m_status.get("pending_count") or 0),
+            "delayed_count": int(u_status.get("delayed_count") or 0),
+            "queue_size": int(u_status.get("queue_size") or 0),
+            "debounce_seconds": int(m_status.get("debounce_seconds") or 10),
+            "multi_debounce_seconds": int(m_status.get("multi_debounce_seconds") or 120),
+            "delay_upload_enabled": bool(upload_cfg.delay_upload_enabled),
+            "delay_upload_mode": str(upload_cfg.delay_upload_mode or "fresh_full_pack"),
+            "delay_upload_minutes": int(upload_cfg.delay_upload_minutes or 60),
+            "delay_fresh_hours": int(upload_cfg.delay_fresh_hours or 6),
+            "auto_upload_enabled": bool(upload_cfg.enabled),
+            "emby_check_enabled": bool(u_status.get("emby_check_enabled")),
+            "last_error": str(m_status.get("last_error") or ""),
+            "last_check_ok": last_check.get("ok") if isinstance(last_check, dict) else None,
+            "last_check_at": str(last_check.get("checked_at") or "") if isinstance(last_check, dict) else "",
+        }
+        return Response(success=True, message="ok", data=data)
 
     def api_flush_delayed(
         self,
