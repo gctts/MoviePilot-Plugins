@@ -23,5 +23,19 @@
       "v1.0.0": "支持 CloudDrive2 API 令牌离线本地认证与 gRPC 实时推送流监控（无推送权限时自动降级高频轮询）；支持指定目录过滤、防秒传漏检、默认 10 秒静默防抖与触发前队列复核，上传完成后通知 CMS 执行增量同步与自动整理。"
     },
     "system_version": ">=3.0.0"
+  },
+  "MdcCd2Notify": {
+    "name": "MDC刮削上传通知CMS",
+    "description": "接收 MDC-NG 刮削完成 Webhook 回调，监控 CloudDrive2 上传队列清空并静默防抖后，再通知 CMS 执行增量同步，避免文件未传完就触发导致漏图/漏NFO。",
+    "labels": "云盘,消息通知,STRM",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png",
+    "author": "gctts",
+    "level": 1,
+    "release": true,
+    "history": {
+      "v1.0.0": "首版发布：暴露 MDC-NG 专用 Webhook（兼容 GET 与 POST JSON 及可选密钥鉴权），收到回调后自动监控指定 CloudDrive2（默认 10.10.10.50:19798）上传队列，支持初始观察期、活跃上传阻塞、多批回调自动合并、队列清零静默防抖、触发前二次复核、超时兜底及失败重试，确认上传全部完成后再通知 CMS 9525 执行增量同步。"
+    },
+    "system_version": ">=3.0.0"
   }
 }
