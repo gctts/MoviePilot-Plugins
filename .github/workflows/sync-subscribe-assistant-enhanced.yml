@@ -1,0 +1,126 @@
+name: Sync SubscribeAssistantEnhanced
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'plugins.v3/subscribeassistantenhanced/**'
+      - 'scripts/sync_subscribe_assistant_enhanced.py'
+      - '.github/workflows/sync-subscribe-assistant-enhanced.yml'
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-subscribe-assistant-enhanced
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Clone upstream InfinityPacer/MoviePilot-Plugins
+        run: |
+          rm -rf /tmp/upstream-infinitypacer
+          git clone --depth 1 --branch main https://github.com/InfinityPacer/MoviePilot-Plugins.git /tmp/upstream-infinitypacer
+
+      - name: Sync plugin and apply wash concurrency lock patch
+        id: sync
+        run: |
+          output="$(python3 scripts/sync_subscribe_assistant_enhanced.py \
+            --upstream-dir /tmp/upstream-infinitypacer \
+            --repo-dir .)"
+          echo "$output"
+          version="$(python3 -c 'import json; print(json.load(open("package.v3.json"))["SubscribeAssistantEnhanced"]["version"])')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Run concurrency lock & syntax tests
+        run: |
+          python3 -m unittest tests/test_subscribe_assistant_enhanced_wash_lock.py -v
+
+      - name: Commit and push synced changes
+        id: commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add \
+            plugins.v3/subscribeassistantenhanced \
+            package.v3.json \
+            icons/subscribeassistantenhanced.png
+
+          if git diff --cached --quiet; then
+            echo "No plugin changes detected."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            git commit -m "chore(SubscribeAssistantEnhanced): sync upstream v${{ steps.sync.outputs.version }} with wash concurrency lock"
+            git push origin HEAD:main
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ensure GitHub Release asset exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${{ steps.sync.outputs.version }}"
+          tag="SubscribeAssistantEnhanced_v${version}"
+          asset="subscribeassistantenhanced_v${version}.zip"
+          release_notes="$(python3 -c 'import json, sys; d=json.load(open("package.v3.json"))["SubscribeAssistantEnhanced"]; print(d.get("history", {}).get("v"+sys.argv[1], "Synced release"))' "$version")"
+
+          need_release=false
+          if [ "${{ steps.commit.outputs.changed }}" = "true" ]; then
+            need_release=true
+          elif ! gh release view "$tag" >/dev/null 2>&1; then
+            need_release=true
+          fi
+
+          if [ "$need_release" != "true" ]; then
+            echo "Release $tag already up to date, skipping."
+            exit 0
+          fi
+
+          rm -f "$asset"
+          (cd plugins.v3 && zip -r "$GITHUB_WORKSPACE/$asset" subscribeassistantenhanced \
+            -x "*/__pycache__/*" -x "*.pyc" -x "*/node_modules/*") >/dev/null
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release delete "$tag" -y
+            git push origin ":refs/tags/$tag" || true
+          fi
+          git tag -d "$tag" >/dev/null 2>&1 || true
+
+          target_sha="$(git rev-parse HEAD)"
+          gh release create "$tag" "$asset" \
+            --title "$tag" \
+            --notes "$release_notes" \
+            --target "$target_sha"
+
+      - name: Notify via Issue on sync failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          title="SubscribeAssistantEnhanced 自动同步/补丁失败"
+          body="GitHub Actions 自动同步 \`InfinityPacer/MoviePilot-Plugins\` 的 \`SubscribeAssistantEnhanced\` 失败，线上仓库未做破坏性改动。请查看运行日志：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          existing="$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
