@@ -3,12 +3,13 @@
     "name": "洗版上传云盘",
     "description": "MP 整理硬链接后按 Emby Cloud 洗版去重自动投递 CloudDrive2 上传（区分秒传成功/流量上传），上传完成智能静默防抖后通知 CMS 自动整理与增量同步。",
     "labels": "云盘,消息通知,STRM",
-    "version": "1.6.3",
+    "version": "1.6.4",
     "icon": "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png",
     "author": "gctts",
     "level": 1,
     "release": true,
     "history": {
+      "v1.6.4": "新增 BDMV / CERTIFICATE / VIDEO_TS 原盘目录拦截 INFO 日志（按原盘根目录合并计数避免刷屏，兼容整目录转移）；优化详情页日志表格排版：固定列宽防止长详情挤压路径列成竖排、文件名与目录双层显示、长详情与 gRPC _InactiveRpcError 自动摘要换行（悬停查看原文）。",
       "v1.6.3": "修复 v1.6.2 漏改 `__init__.py` 中 `plugin_version` 导致更新后仍加载旧版本号 `1.6.1`、命中浏览器旧 `remoteEntry.js?v=1.6.1` 缓存引发「组件加载错误」的问题；同步统一前后端与清单版本号为 `1.6.3`。",
       "v1.6.2": "详情页日志区新增「MP 自动投递与上传结果 / CMS 通知日志」顶部标签切换（带数量角标），首屏即可切换查看 CMS 触发记录；上传结果回填真实完成时间（finished_at）；修复 FileSystemChange 对同路径已完成文件重复刷新静默计时器导致多等一轮防抖的问题，并补齐状态接口中的 multi_debounce_seconds。",
       "v1.6.1": "修复点击插件卡片打开详情页时因未暴露 `./Page` 联邦组件导致「组件加载错误」的问题；新增同样现代风格的 Vue 详情页（含状态概览卡、延迟待投递队列操作、上传结果彩色标签与 CMS 触发历史，配套 `GET /detail` 接口）。",
@@ -21,20 +22,6 @@
       "v1.1.0": "新增监听 MoviePilot 原生整理完成事件（TransferComplete），按多条路径映射规则与后缀白名单保留相对子目录结构，自动调用 CloudDrive2 原生 CopyFile 上传（优先 115 秒传，不能秒传走流量上传）；冲突策略支持跳过/覆盖/重命名可选，并在详情页展示投递记录。",
       "v1.0.1": "优化活跃上传期日志去重（不再刷屏）、放宽传输中兜底对账间隔至 15 秒并复用现有 gRPC 长连接；自动兼容去除误粘贴的 Bearer 前缀。",
       "v1.0.0": "支持 CloudDrive2 API 令牌离线本地认证与 gRPC 实时推送流监控（无推送权限时自动降级高频轮询）；支持指定目录过滤、防秒传漏检、默认 10 秒静默防抖与触发前队列复核，上传完成后通知 CMS 执行增量同步与自动整理。"
-    },
-    "system_version": ">=3.0.0"
-  },
-  "MdcCd2Notify": {
-    "name": "MDC刮削上传通知CMS",
-    "description": "接收 MDC-NG 刮削完成 Webhook 回调，监控 CloudDrive2 上传队列清空并静默防抖后，再通知 CMS 执行增量同步，避免文件未传完就触发导致漏图/漏NFO。",
-    "labels": "云盘,消息通知,STRM",
-    "version": "1.0.0",
-    "icon": "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png",
-    "author": "gctts",
-    "level": 1,
-    "release": true,
-    "history": {
-      "v1.0.0": "首版发布：暴露 MDC-NG 专用 Webhook（兼容 GET 与 POST JSON 及可选密钥鉴权），收到回调后自动监控指定 CloudDrive2（默认 10.10.10.50:19798）上传队列，支持初始观察期、活跃上传阻塞、多批回调自动合并、队列清零静默防抖、触发前二次复核、超时兜底及失败重试，确认上传全部完成后再通知 CMS 9525 执行增量同步。"
     },
     "system_version": ">=3.0.0"
   }

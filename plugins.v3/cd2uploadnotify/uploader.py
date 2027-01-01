@@ -215,6 +215,24 @@ def _join_cloud_path(base: str, rel: str) -> str:
     return f"{base_norm}/{rel_clean}"
 
 
+def detect_disc_structure_root(path: str) -> str:
+    """
+    若路径位于蓝光/DVD 原盘文件夹结构内（BDMV / CERTIFICATE / VIDEO_TS），
+    返回匹配到的原盘根目录路径；否则返回空字符串。
+    """
+    norm = normalize_cloud_path(path)
+    if not norm or norm == "/":
+        return ""
+    posix = PurePosixPath(norm)
+    parts = posix.parts
+    for idx, part in enumerate(parts[:-1]):
+        if part.lower() in DISC_STRUCTURE_DIR_NAMES:
+            return str(PurePosixPath(*parts[: idx + 1]))
+    if not posix.suffix and posix.name.lower() in DISC_STRUCTURE_DIR_NAMES:
+        return norm
+    return ""
+
+
 def is_disc_structure_path(path: str) -> bool:
     """
     判断路径是否位于蓝光/DVD 原盘文件夹结构内（如 BDMV / CERTIFICATE / VIDEO_TS）。
@@ -222,18 +240,7 @@ def is_disc_structure_path(path: str) -> bool:
     仅按完整目录段名匹配（忽略大小写），避免误伤文件名中带有 `BDMV` 字样的单文件（如 `xxx.BDMV.Remux.mkv`）
     以及单文件 `.iso`、独立 `.ts`/`.m2ts`。
     """
-    norm = normalize_cloud_path(path)
-    if not norm or norm == "/":
-        return False
-    posix = PurePosixPath(norm)
-    # 检查所有上级目录段；若路径本身就是原盘目录名（无后缀）同样拦截
-    dir_parts = posix.parent.parts
-    for part in dir_parts:
-        if part.lower() in DISC_STRUCTURE_DIR_NAMES:
-            return True
-    if not posix.suffix and posix.name.lower() in DISC_STRUCTURE_DIR_NAMES:
-        return True
-    return False
+    return bool(detect_disc_structure_root(path))
 
 
 def build_upload_job(
@@ -1139,8 +1146,13 @@ class CloudDriveCopyUploader:
             for key in expired:
                 self._recent_submitted.pop(key, None)
             delayed_keys = {f"{j.cd2_source_path}->{j.cd2_dest_dir}" for j in self._delayed_jobs}
+            blocked_disc_counts: Dict[str, int] = {}
 
             for raw_path in local_paths:
+                disc_root = detect_disc_structure_root(raw_path)
+                if disc_root:
+                    blocked_disc_counts[disc_root] = blocked_disc_counts.get(disc_root, 0) + 1
+                    continue
                 job = build_upload_job(
                     local_file_path=raw_path,
                     rules=self._upload_config.mappings,
@@ -1196,6 +1208,10 @@ class CloudDriveCopyUploader:
                     self._logger.info(
                         f"[CD2自动上传] 已加入上传队列：{job.cd2_source_path} → {job.cd2_dest_dir}"
                     )
+            for disc_root, cnt in blocked_disc_counts.items():
+                self._logger.info(
+                    f"[CD2自动上传] 已拦截原盘目录（跳过 {cnt} 个文件，不上传云盘）：{disc_root}"
+                )
             if use_delay and enqueued > 0:
                 self._persist_delayed_locked()
         return enqueued

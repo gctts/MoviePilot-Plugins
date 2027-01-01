@@ -31,38 +31,56 @@ const _hoisted_20 = {
 const _hoisted_21 = { class: "cd2p-card-head" };
 const _hoisted_22 = { class: "cd2p-card-title" };
 const _hoisted_23 = { class: "d-flex ga-2" };
-const _hoisted_24 = { class: "cd2p-path" };
-const _hoisted_25 = { class: "text-no-wrap" };
-const _hoisted_26 = { class: "text-no-wrap" };
-const _hoisted_27 = { class: "cd2p-card" };
-const _hoisted_28 = { class: "cd2p-card-head" };
-const _hoisted_29 = {
+const _hoisted_24 = ["title"];
+const _hoisted_25 = { class: "cd2p-file-name" };
+const _hoisted_26 = {
+  key: 0,
+  class: "cd2p-file-dir"
+};
+const _hoisted_27 = { class: "cd2p-cell-detail" };
+const _hoisted_28 = { class: "text-no-wrap" };
+const _hoisted_29 = { class: "text-no-wrap" };
+const _hoisted_30 = { class: "cd2p-card" };
+const _hoisted_31 = { class: "cd2p-card-head" };
+const _hoisted_32 = {
   class: "cd2p-tab-bar",
   role: "tablist",
   "aria-label": "日志视图切换"
 };
-const _hoisted_30 = ["aria-selected"];
-const _hoisted_31 = { class: "cd2p-tab-count" };
-const _hoisted_32 = ["aria-selected"];
-const _hoisted_33 = { class: "cd2p-tab-count" };
-const _hoisted_34 = { class: "cd2p-card-sub" };
-const _hoisted_35 = { class: "text-no-wrap" };
-const _hoisted_36 = {
+const _hoisted_33 = ["aria-selected"];
+const _hoisted_34 = { class: "cd2p-tab-count" };
+const _hoisted_35 = ["aria-selected"];
+const _hoisted_36 = { class: "cd2p-tab-count" };
+const _hoisted_37 = { class: "cd2p-card-sub" };
+const _hoisted_38 = { class: "cd2p-cell-time" };
+const _hoisted_39 = {
   key: 0,
   class: "cd2p-time-sub"
 };
-const _hoisted_37 = { class: "cd2p-path" };
-const _hoisted_38 = { class: "text-no-wrap" };
-const _hoisted_39 = {
+const _hoisted_40 = ["title"];
+const _hoisted_41 = { class: "cd2p-file-name" };
+const _hoisted_42 = {
+  key: 0,
+  class: "cd2p-file-dir"
+};
+const _hoisted_43 = { class: "cd2p-cell-status" };
+const _hoisted_44 = ["title"];
+const _hoisted_45 = {
   key: 1,
   class: "cd2p-empty"
 };
-const _hoisted_40 = { class: "text-no-wrap" };
-const _hoisted_41 = { class: "text-no-wrap" };
-const _hoisted_42 = { class: "text-no-wrap" };
-const _hoisted_43 = { class: "cd2p-path" };
-const _hoisted_44 = { class: "text-no-wrap" };
-const _hoisted_45 = {
+const _hoisted_46 = { class: "cd2p-cell-time" };
+const _hoisted_47 = { class: "text-no-wrap" };
+const _hoisted_48 = { class: "text-no-wrap" };
+const _hoisted_49 = ["title"];
+const _hoisted_50 = { class: "cd2p-file-name" };
+const _hoisted_51 = {
+  key: 0,
+  class: "cd2p-file-dir"
+};
+const _hoisted_52 = { class: "cd2p-cell-status" };
+const _hoisted_53 = ["title"];
+const _hoisted_54 = {
   key: 1,
   class: "cd2p-empty"
 };
@@ -93,6 +111,31 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
       if (status === "已跳过" || status === "CD2跳过") return "secondary";
       if (status === "上传失败" || status === "投递失败" || !ok) return "error";
       return "primary";
+    };
+    const splitPath = (raw) => {
+      const s = String(raw || "").replace(/\\/g, "/").trim();
+      if (!s) return { name: "-", dir: "" };
+      const idx = s.lastIndexOf("/");
+      if (idx === -1) return { name: s, dir: "" };
+      return { name: s.slice(idx + 1) || s, dir: s.slice(0, idx) };
+    };
+    const formatDetail = (raw) => {
+      const s = String(raw || "").trim();
+      if (!s) return "-";
+      if (s.includes("_InactiveRpcError")) {
+        const codeMatch = s.match(/status\s*=\s*StatusCode\.([A-Z_]+)/);
+        const detailMatch = s.match(/details\s*=\s*"([^"]+)"/);
+        if (codeMatch?.[1] === "NOT_FOUND") {
+          return "CD2 未找到源文件（NOT_FOUND），文件可能已在本地被替换或删除";
+        }
+        if (codeMatch && detailMatch) {
+          return `CD2 RPC 错误（${codeMatch[1]}）：${detailMatch[1]}`;
+        }
+        if (codeMatch) {
+          return `CD2 RPC 错误（${codeMatch[1]}）`;
+        }
+      }
+      return s;
     };
     const fetchDetail = async () => {
       if (!props.api) return;
@@ -149,7 +192,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               _createElementVNode("div", { class: "cd2p-breadcrumb" }, "MoviePilot › 插件 › 运行详情"),
               _createElementVNode("div", { class: "cd2p-title-row" }, [
                 _createElementVNode("span", { class: "cd2p-title" }, "洗版上传云盘"),
-                _createElementVNode("span", { class: "cd2p-badge" }, "v1.6.3")
+                _createElementVNode("span", { class: "cd2p-badge" }, "v1.6.4")
               ])
             ], -1))
           ]),
@@ -275,10 +318,17 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
             ]),
             _createVNode(_component_v_table, {
               density: "compact",
-              hover: ""
+              hover: "",
+              class: "cd2p-table"
             }, {
               default: _withCtx(() => [
-                _cache[20] || (_cache[20] = _createElementVNode("thead", null, [
+                _cache[20] || (_cache[20] = _createElementVNode("colgroup", null, [
+                  _createElementVNode("col", { style: { "width": "42%" } }),
+                  _createElementVNode("col", { style: { "width": "22%" } }),
+                  _createElementVNode("col", { style: { "width": "20%" } }),
+                  _createElementVNode("col", { style: { "width": "16%" } })
+                ], -1)),
+                _cache[21] || (_cache[21] = _createElementVNode("thead", null, [
                   _createElementVNode("tr", null, [
                     _createElementVNode("th", null, "CD2 源文件"),
                     _createElementVNode("th", null, "延迟原因"),
@@ -291,10 +341,16 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                     return _openBlock(), _createElementBlock("tr", {
                       key: item.job_id
                     }, [
-                      _createElementVNode("td", _hoisted_24, _toDisplayString(item.source), 1),
-                      _createElementVNode("td", null, _toDisplayString(item.delay_reason), 1),
-                      _createElementVNode("td", _hoisted_25, _toDisplayString(item.due_at) + "（剩 " + _toDisplayString(item.remaining_minutes) + " 分）", 1),
-                      _createElementVNode("td", _hoisted_26, [
+                      _createElementVNode("td", {
+                        class: "cd2p-cell-path",
+                        title: item.source
+                      }, [
+                        _createElementVNode("div", _hoisted_25, _toDisplayString(splitPath(item.source).name), 1),
+                        splitPath(item.source).dir ? (_openBlock(), _createElementBlock("div", _hoisted_26, _toDisplayString(splitPath(item.source).dir), 1)) : _createCommentVNode("", true)
+                      ], 8, _hoisted_24),
+                      _createElementVNode("td", _hoisted_27, _toDisplayString(item.delay_reason), 1),
+                      _createElementVNode("td", _hoisted_28, _toDisplayString(item.due_at) + "（剩 " + _toDisplayString(item.remaining_minutes) + " 分）", 1),
+                      _createElementVNode("td", _hoisted_29, [
                         _createVNode(_component_v_btn, {
                           size: "x-small",
                           color: "primary",
@@ -328,9 +384,9 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               _: 1
             })
           ])) : _createCommentVNode("", true),
-          _createElementVNode("section", _hoisted_27, [
-            _createElementVNode("div", _hoisted_28, [
-              _createElementVNode("div", _hoisted_29, [
+          _createElementVNode("section", _hoisted_30, [
+            _createElementVNode("div", _hoisted_31, [
+              _createElementVNode("div", _hoisted_32, [
                 _createElementVNode("button", {
                   type: "button",
                   role: "tab",
@@ -338,9 +394,9 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   class: _normalizeClass(["cd2p-tab-btn", { "is-active": activeLogTab.value === "upload" }]),
                   onClick: _cache[5] || (_cache[5] = ($event) => activeLogTab.value = "upload")
                 }, [
-                  _cache[21] || (_cache[21] = _createElementVNode("span", null, "MP 自动投递与上传结果", -1)),
-                  _createElementVNode("span", _hoisted_31, _toDisplayString(uploadHistory.value.length), 1)
-                ], 10, _hoisted_30),
+                  _cache[22] || (_cache[22] = _createElementVNode("span", null, "MP 自动投递与上传结果", -1)),
+                  _createElementVNode("span", _hoisted_34, _toDisplayString(uploadHistory.value.length), 1)
+                ], 10, _hoisted_33),
                 _createElementVNode("button", {
                   type: "button",
                   role: "tab",
@@ -348,20 +404,27 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   class: _normalizeClass(["cd2p-tab-btn", { "is-active": activeLogTab.value === "cms" }]),
                   onClick: _cache[6] || (_cache[6] = ($event) => activeLogTab.value = "cms")
                 }, [
-                  _cache[22] || (_cache[22] = _createElementVNode("span", null, "CMS 通知日志", -1)),
-                  _createElementVNode("span", _hoisted_33, _toDisplayString(cmsHistory.value.length), 1)
-                ], 10, _hoisted_32)
+                  _cache[23] || (_cache[23] = _createElementVNode("span", null, "CMS 通知日志", -1)),
+                  _createElementVNode("span", _hoisted_36, _toDisplayString(cmsHistory.value.length), 1)
+                ], 10, _hoisted_35)
               ]),
-              _createElementVNode("div", _hoisted_34, _toDisplayString(activeLogTab.value === "upload" ? "自动回填秒传成功 / 流量上传 / 已跳过 / 上传失败" : "上传静默防抖完成后自动通知 CMS 执行整理与增量同步"), 1)
+              _createElementVNode("div", _hoisted_37, _toDisplayString(activeLogTab.value === "upload" ? "自动回填秒传成功 / 流量上传 / 已跳过 / 上传失败" : "上传静默防抖完成后自动通知 CMS 执行整理与增量同步"), 1)
             ]),
             activeLogTab.value === "upload" ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
               uploadHistory.value.length > 0 ? (_openBlock(), _createBlock(_component_v_table, {
                 key: 0,
                 density: "compact",
-                hover: ""
+                hover: "",
+                class: "cd2p-table"
               }, {
                 default: _withCtx(() => [
-                  _cache[23] || (_cache[23] = _createElementVNode("thead", null, [
+                  _cache[24] || (_cache[24] = _createElementVNode("colgroup", null, [
+                    _createElementVNode("col", { style: { "width": "148px" } }),
+                    _createElementVNode("col", { style: { "width": "39%" } }),
+                    _createElementVNode("col", { style: { "width": "88px" } }),
+                    _createElementVNode("col")
+                  ], -1)),
+                  _cache[25] || (_cache[25] = _createElementVNode("thead", null, [
                     _createElementVNode("tr", null, [
                       _createElementVNode("th", { class: "text-no-wrap" }, "时间（投递 / 完成）"),
                       _createElementVNode("th", null, "CD2 源文件"),
@@ -372,12 +435,18 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   _createElementVNode("tbody", null, [
                     (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(uploadHistory.value, (item, idx) => {
                       return _openBlock(), _createElementBlock("tr", { key: idx }, [
-                        _createElementVNode("td", _hoisted_35, [
-                          _createElementVNode("div", null, _toDisplayString(item.time), 1),
-                          item.finished_at ? (_openBlock(), _createElementBlock("div", _hoisted_36, " 完成 " + _toDisplayString(item.finished_at), 1)) : _createCommentVNode("", true)
-                        ]),
-                        _createElementVNode("td", _hoisted_37, _toDisplayString(item.source), 1),
                         _createElementVNode("td", _hoisted_38, [
+                          _createElementVNode("div", null, _toDisplayString(item.time), 1),
+                          item.finished_at ? (_openBlock(), _createElementBlock("div", _hoisted_39, " 完成 " + _toDisplayString(item.finished_at), 1)) : _createCommentVNode("", true)
+                        ]),
+                        _createElementVNode("td", {
+                          class: "cd2p-cell-path",
+                          title: item.source
+                        }, [
+                          _createElementVNode("div", _hoisted_41, _toDisplayString(splitPath(item.source).name), 1),
+                          splitPath(item.source).dir ? (_openBlock(), _createElementBlock("div", _hoisted_42, _toDisplayString(splitPath(item.source).dir), 1)) : _createCommentVNode("", true)
+                        ], 8, _hoisted_40),
+                        _createElementVNode("td", _hoisted_43, [
                           _createVNode(_component_v_chip, {
                             size: "x-small",
                             variant: "tonal",
@@ -389,21 +458,33 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                             _: 2
                           }, 1032, ["color"])
                         ]),
-                        _createElementVNode("td", null, _toDisplayString(item.detail), 1)
+                        _createElementVNode("td", {
+                          class: "cd2p-cell-detail",
+                          title: item.detail
+                        }, _toDisplayString(formatDetail(item.detail)), 9, _hoisted_44)
                       ]);
                     }), 128))
                   ])
                 ]),
                 _: 1
-              })) : (_openBlock(), _createElementBlock("div", _hoisted_39, "暂无投递与上传记录"))
+              })) : (_openBlock(), _createElementBlock("div", _hoisted_45, "暂无投递与上传记录"))
             ], 64)) : (_openBlock(), _createElementBlock(_Fragment, { key: 1 }, [
               cmsHistory.value.length > 0 ? (_openBlock(), _createBlock(_component_v_table, {
                 key: 0,
                 density: "compact",
-                hover: ""
+                hover: "",
+                class: "cd2p-table"
               }, {
                 default: _withCtx(() => [
-                  _cache[24] || (_cache[24] = _createElementVNode("thead", null, [
+                  _cache[26] || (_cache[26] = _createElementVNode("colgroup", null, [
+                    _createElementVNode("col", { style: { "width": "148px" } }),
+                    _createElementVNode("col", { style: { "width": "82px" } }),
+                    _createElementVNode("col", { style: { "width": "64px" } }),
+                    _createElementVNode("col", { style: { "width": "36%" } }),
+                    _createElementVNode("col", { style: { "width": "72px" } }),
+                    _createElementVNode("col")
+                  ], -1)),
+                  _cache[27] || (_cache[27] = _createElementVNode("thead", null, [
                     _createElementVNode("tr", null, [
                       _createElementVNode("th", { class: "text-no-wrap" }, "时间"),
                       _createElementVNode("th", { class: "text-no-wrap" }, "方式"),
@@ -416,11 +497,17 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                   _createElementVNode("tbody", null, [
                     (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(cmsHistory.value, (item, idx) => {
                       return _openBlock(), _createElementBlock("tr", { key: idx }, [
-                        _createElementVNode("td", _hoisted_40, _toDisplayString(item.time), 1),
-                        _createElementVNode("td", _hoisted_41, _toDisplayString(item.mode), 1),
-                        _createElementVNode("td", _hoisted_42, _toDisplayString(item.file_count), 1),
-                        _createElementVNode("td", _hoisted_43, _toDisplayString(item.sample), 1),
-                        _createElementVNode("td", _hoisted_44, [
+                        _createElementVNode("td", _hoisted_46, _toDisplayString(item.time), 1),
+                        _createElementVNode("td", _hoisted_47, _toDisplayString(item.mode), 1),
+                        _createElementVNode("td", _hoisted_48, _toDisplayString(item.file_count), 1),
+                        _createElementVNode("td", {
+                          class: "cd2p-cell-path",
+                          title: item.sample
+                        }, [
+                          _createElementVNode("div", _hoisted_50, _toDisplayString(splitPath(item.sample).name), 1),
+                          splitPath(item.sample).dir ? (_openBlock(), _createElementBlock("div", _hoisted_51, _toDisplayString(splitPath(item.sample).dir), 1)) : _createCommentVNode("", true)
+                        ], 8, _hoisted_49),
+                        _createElementVNode("td", _hoisted_52, [
                           _createVNode(_component_v_chip, {
                             size: "x-small",
                             variant: "tonal",
@@ -432,13 +519,16 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
                             _: 2
                           }, 1032, ["color"])
                         ]),
-                        _createElementVNode("td", null, _toDisplayString(item.detail), 1)
+                        _createElementVNode("td", {
+                          class: "cd2p-cell-detail",
+                          title: item.detail
+                        }, _toDisplayString(formatDetail(item.detail)), 9, _hoisted_53)
                       ]);
                     }), 128))
                   ])
                 ]),
                 _: 1
-              })) : (_openBlock(), _createElementBlock("div", _hoisted_45, "暂无 CMS 触发记录"))
+              })) : (_openBlock(), _createElementBlock("div", _hoisted_54, "暂无 CMS 触发记录"))
             ], 64))
           ])
         ])
@@ -447,6 +537,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-18586df3"]]);
+const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-3683ffe9"]]);
 
 export { Page as default };

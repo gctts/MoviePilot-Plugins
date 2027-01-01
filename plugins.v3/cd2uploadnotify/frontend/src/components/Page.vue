@@ -73,6 +73,33 @@ const statusColor = (status: string, ok: boolean): string => {
   return 'primary'
 }
 
+const splitPath = (raw: string): { name: string; dir: string } => {
+  const s = String(raw || '').replace(/\\/g, '/').trim()
+  if (!s) return { name: '-', dir: '' }
+  const idx = s.lastIndexOf('/')
+  if (idx === -1) return { name: s, dir: '' }
+  return { name: s.slice(idx + 1) || s, dir: s.slice(0, idx) }
+}
+
+const formatDetail = (raw: string): string => {
+  const s = String(raw || '').trim()
+  if (!s) return '-'
+  if (s.includes('_InactiveRpcError')) {
+    const codeMatch = s.match(/status\s*=\s*StatusCode\.([A-Z_]+)/)
+    const detailMatch = s.match(/details\s*=\s*"([^"]+)"/)
+    if (codeMatch?.[1] === 'NOT_FOUND') {
+      return 'CD2 未找到源文件（NOT_FOUND），文件可能已在本地被替换或删除'
+    }
+    if (codeMatch && detailMatch) {
+      return `CD2 RPC 错误（${codeMatch[1]}）：${detailMatch[1]}`
+    }
+    if (codeMatch) {
+      return `CD2 RPC 错误（${codeMatch[1]}）`
+    }
+  }
+  return s
+}
+
 const fetchDetail = async () => {
   if (!props.api) return
   loading.value = true
@@ -124,7 +151,7 @@ onMounted(() => {
           <div class="cd2p-breadcrumb">MoviePilot › 插件 › 运行详情</div>
           <div class="cd2p-title-row">
             <span class="cd2p-title">洗版上传云盘</span>
-            <span class="cd2p-badge">v1.6.3</span>
+            <span class="cd2p-badge">v1.6.4</span>
           </div>
         </div>
       </div>
@@ -233,7 +260,13 @@ onMounted(() => {
             </v-btn>
           </div>
         </div>
-        <v-table density="compact" hover>
+        <v-table density="compact" hover class="cd2p-table">
+          <colgroup>
+            <col style="width: 42%" />
+            <col style="width: 22%" />
+            <col style="width: 20%" />
+            <col style="width: 16%" />
+          </colgroup>
           <thead>
             <tr>
               <th>CD2 源文件</th>
@@ -244,8 +277,13 @@ onMounted(() => {
           </thead>
           <tbody>
             <tr v-for="item in delayedJobs" :key="item.job_id">
-              <td class="cd2p-path">{{ item.source }}</td>
-              <td>{{ item.delay_reason }}</td>
+              <td class="cd2p-cell-path" :title="item.source">
+                <div class="cd2p-file-name">{{ splitPath(item.source).name }}</div>
+                <div v-if="splitPath(item.source).dir" class="cd2p-file-dir">
+                  {{ splitPath(item.source).dir }}
+                </div>
+              </td>
+              <td class="cd2p-cell-detail">{{ item.delay_reason }}</td>
               <td class="text-no-wrap">{{ item.due_at }}（剩 {{ item.remaining_minutes }} 分）</td>
               <td class="text-no-wrap">
                 <v-btn
@@ -310,7 +348,13 @@ onMounted(() => {
         </div>
 
         <template v-if="activeLogTab === 'upload'">
-          <v-table v-if="uploadHistory.length > 0" density="compact" hover>
+          <v-table v-if="uploadHistory.length > 0" density="compact" hover class="cd2p-table">
+            <colgroup>
+              <col style="width: 148px" />
+              <col style="width: 39%" />
+              <col style="width: 88px" />
+              <col />
+            </colgroup>
             <thead>
               <tr>
                 <th class="text-no-wrap">时间（投递 / 完成）</th>
@@ -321,14 +365,19 @@ onMounted(() => {
             </thead>
             <tbody>
               <tr v-for="(item, idx) in uploadHistory" :key="idx">
-                <td class="text-no-wrap">
+                <td class="cd2p-cell-time">
                   <div>{{ item.time }}</div>
                   <div v-if="item.finished_at" class="cd2p-time-sub">
                     完成 {{ item.finished_at }}
                   </div>
                 </td>
-                <td class="cd2p-path">{{ item.source }}</td>
-                <td class="text-no-wrap">
+                <td class="cd2p-cell-path" :title="item.source">
+                  <div class="cd2p-file-name">{{ splitPath(item.source).name }}</div>
+                  <div v-if="splitPath(item.source).dir" class="cd2p-file-dir">
+                    {{ splitPath(item.source).dir }}
+                  </div>
+                </td>
+                <td class="cd2p-cell-status">
                   <v-chip
                     size="x-small"
                     variant="tonal"
@@ -337,7 +386,9 @@ onMounted(() => {
                     {{ item.status || (item.success ? '成功' : '失败') }}
                   </v-chip>
                 </td>
-                <td>{{ item.detail }}</td>
+                <td class="cd2p-cell-detail" :title="item.detail">
+                  {{ formatDetail(item.detail) }}
+                </td>
               </tr>
             </tbody>
           </v-table>
@@ -345,7 +396,15 @@ onMounted(() => {
         </template>
 
         <template v-else>
-          <v-table v-if="cmsHistory.length > 0" density="compact" hover>
+          <v-table v-if="cmsHistory.length > 0" density="compact" hover class="cd2p-table">
+            <colgroup>
+              <col style="width: 148px" />
+              <col style="width: 82px" />
+              <col style="width: 64px" />
+              <col style="width: 36%" />
+              <col style="width: 72px" />
+              <col />
+            </colgroup>
             <thead>
               <tr>
                 <th class="text-no-wrap">时间</th>
@@ -358,11 +417,16 @@ onMounted(() => {
             </thead>
             <tbody>
               <tr v-for="(item, idx) in cmsHistory" :key="idx">
-                <td class="text-no-wrap">{{ item.time }}</td>
+                <td class="cd2p-cell-time">{{ item.time }}</td>
                 <td class="text-no-wrap">{{ item.mode }}</td>
                 <td class="text-no-wrap">{{ item.file_count }}</td>
-                <td class="cd2p-path">{{ item.sample }}</td>
-                <td class="text-no-wrap">
+                <td class="cd2p-cell-path" :title="item.sample">
+                  <div class="cd2p-file-name">{{ splitPath(item.sample).name }}</div>
+                  <div v-if="splitPath(item.sample).dir" class="cd2p-file-dir">
+                    {{ splitPath(item.sample).dir }}
+                  </div>
+                </td>
+                <td class="cd2p-cell-status">
                   <v-chip
                     size="x-small"
                     variant="tonal"
@@ -371,7 +435,9 @@ onMounted(() => {
                     {{ item.success ? '成功' : '失败' }}
                   </v-chip>
                 </td>
-                <td>{{ item.detail }}</td>
+                <td class="cd2p-cell-detail" :title="item.detail">
+                  {{ formatDetail(item.detail) }}
+                </td>
               </tr>
             </tbody>
           </v-table>
@@ -564,16 +630,60 @@ onMounted(() => {
   color: rgb(var(--v-theme-primary));
 }
 
+.cd2p-table :deep(table) {
+  table-layout: fixed;
+  width: 100%;
+  min-width: 680px;
+}
+
+.cd2p-table :deep(td),
+.cd2p-table :deep(th) {
+  vertical-align: top;
+  padding-top: 9px !important;
+  padding-bottom: 9px !important;
+}
+
+.cd2p-cell-time {
+  white-space: nowrap;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cd2p-cell-status {
+  white-space: nowrap;
+}
+
+.cd2p-cell-path {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.cd2p-file-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.cd2p-file-dir {
+  font-size: 11px;
+  opacity: 0.58;
+  line-height: 1.35;
+  margin-top: 2px;
+}
+
+.cd2p-cell-detail {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
 .cd2p-time-sub {
   font-size: 11px;
   opacity: 0.6;
   margin-top: 2px;
-}
-
-.cd2p-path {
-  font-size: 12px;
-  word-break: break-all;
-  max-width: 380px;
 }
 
 .cd2p-empty {

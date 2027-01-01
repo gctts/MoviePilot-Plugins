@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import datetime
 from pathlib import PurePosixPath
 from threading import RLock
@@ -37,6 +38,7 @@ from .uploader import (
     DEFAULT_UPLOAD_MAPPINGS,
     DownloadBatchHintCache,
     classify_transfer_batch,
+    detect_disc_structure_root,
     evaluate_upload_delay,
     extract_local_transfer_paths,
     extract_transfer_media_context,
@@ -64,7 +66,7 @@ class CD2UploadNotify(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png"
     # 插件版本
-    plugin_version = "1.6.3"
+    plugin_version = "1.6.4"
     # 插件作者
     plugin_author = "gctts"
     # 作者主页
@@ -284,6 +286,41 @@ class CD2UploadNotify(_PluginBase):
             return
         local_paths = extract_local_transfer_paths(event.event_data)
         if not local_paths:
+            # 整目录转移（如 BDMV/CERTIFICATE 原盘）在 TransferComplete 中可能没有文件列表，这里补充一条明确拦截日志
+            if uploader is not None:
+                data = event.event_data if isinstance(event.event_data, dict) else {}
+                ti = (
+                    data.get("transferinfo")
+                    if isinstance(data, dict)
+                    else getattr(event.event_data, "transferinfo", None)
+                )
+                if ti is not None and (
+                    ti.get("success", False) if isinstance(ti, dict) else getattr(ti, "success", False)
+                ):
+                    t_item = ti.get("target_item") if isinstance(ti, dict) else getattr(ti, "target_item", None)
+                    t_dir = ti.get("target_diritem") if isinstance(ti, dict) else getattr(ti, "target_diritem", None)
+                    t_path = ""
+                    for obj in (t_item, t_dir):
+                        if obj is None:
+                            continue
+                        p = obj.get("path") if isinstance(obj, dict) else getattr(obj, "path", "")
+                        if p:
+                            t_path = str(p)
+                            break
+                    if t_path:
+                        disc_root = detect_disc_structure_root(t_path)
+                        if not disc_root:
+                            try:
+                                if os.path.isdir(t_path):
+                                    children = {name.lower() for name in os.listdir(t_path)}
+                                    if children & {"bdmv", "certificate", "video_ts"}:
+                                        disc_root = t_path
+                            except OSError:
+                                pass
+                        if disc_root:
+                            logger.info(
+                                f"[CD2自动上传] 已拦截原盘目录（不上传云盘）：{disc_root}"
+                            )
             return
 
         if monitor is not None:

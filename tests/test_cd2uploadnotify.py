@@ -56,6 +56,7 @@ DEFAULT_UPLOAD_EXTENSIONS = _uploader_mod.DEFAULT_UPLOAD_EXTENSIONS
 DownloadBatchHintCache = _uploader_mod.DownloadBatchHintCache
 build_upload_job = _uploader_mod.build_upload_job
 classify_transfer_batch = _uploader_mod.classify_transfer_batch
+detect_disc_structure_root = _uploader_mod.detect_disc_structure_root
 detect_multi_episode_source_dir = _uploader_mod.detect_multi_episode_source_dir
 evaluate_upload_delay = _uploader_mod.evaluate_upload_delay
 extract_local_transfer_paths = _uploader_mod.extract_local_transfer_paths
@@ -1460,6 +1461,57 @@ class TestDelayedUploadForRapidUpload(unittest.TestCase):
         st = mon.get_status()
         self.assertEqual(st["debounce_seconds"], 15)
         self.assertEqual(st["multi_debounce_seconds"], 180)
+
+    def test_disc_structure_intercept_logs_grouped_info(self) -> None:
+        bdmv_root = "/Media/Emby/电影/华语电影/测试原盘 (2026)/BDMV"
+        self.assertEqual(
+            detect_disc_structure_root(f"{bdmv_root}/STREAM/00000.m2ts"),
+            bdmv_root,
+        )
+        self.assertEqual(
+            detect_disc_structure_root("/Media/Emby/电影/测试.BDMV.Remux.mkv"),
+            "",
+        )
+
+        logs: List[str] = []
+
+        class CapturingLogger:
+            def info(self, msg: str) -> None:
+                logs.append(msg)
+
+            def debug(self, msg: str) -> None:
+                pass
+
+            def warning(self, msg: str) -> None:
+                pass
+
+            def error(self, msg: str) -> None:
+                pass
+
+        up_cfg = AutoUploadConfig(
+            enabled=True,
+            mappings=parse_mapping_rules(
+                "/Media/Emby/电影|/Emby/电影|/459T/Cloud-Media-SynC/转存文件夹"
+            ),
+            extensions=parse_extensions("mp4,mkv,iso,ts"),
+        )
+        up = CloudDriveCopyUploader(
+            MonitorConfig(host="127.0.0.1", port="19798", api_token="tok"),
+            up_cfg,
+            CapturingLogger(),
+        )
+        enqueued = up.enqueue_local_paths(
+            [
+                f"{bdmv_root}/STREAM/00000.m2ts",
+                f"{bdmv_root}/STREAM/00001.m2ts",
+                f"{bdmv_root}/index.bdmv",
+            ]
+        )
+        self.assertEqual(enqueued, 0)
+        self.assertEqual(len(logs), 1)
+        self.assertIn("已拦截原盘目录", logs[0])
+        self.assertIn("3 个文件", logs[0])
+        self.assertIn(bdmv_root, logs[0])
 
 
 if __name__ == "__main__":
