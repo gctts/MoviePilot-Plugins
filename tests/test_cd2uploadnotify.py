@@ -1608,6 +1608,87 @@ class TestDelayedUploadForRapidUpload(unittest.TestCase):
                 else:
                     sys.modules[k] = v
 
+    def test_copyfile_retries_on_770004_rate_limit(self) -> None:
+        calls = {"copy": 0}
+
+        class FakeRateLimitError(Exception):
+            pass
+
+        class FakeStub:
+            def CopyFile(self, req, metadata=None):
+                calls["copy"] += 1
+                if calls["copy"] == 1:
+                    raise FakeRateLimitError(
+                        "api error: code: 770004, message: 已达到当前访问上限，请稍后再试"
+                    )
+                return SimpleNamespace(success=True, errorMessage="")
+
+        class FakeClient:
+            def __init__(self) -> None:
+                self.stub = FakeStub()
+
+            def _create_authorized_metadata(self):
+                return [("authorization", "Bearer tok")]
+
+            def create_folder(self, parent_path, folder_name):
+                return SimpleNamespace(result=SimpleNamespace(success=True, errorMessage=""))
+
+            def close(self) -> None:
+                pass
+
+        fake_pb2 = types.SimpleNamespace(
+            CopyFileRequest=lambda theFilePaths, destPath, conflictPolicy: SimpleNamespace(
+                theFilePaths=theFilePaths, destPath=destPath, conflictPolicy=conflictPolicy
+            ),
+        )
+        fake_proto = types.ModuleType("clouddrive2_client.proto")
+        fake_proto.clouddrive_pb2 = fake_pb2
+        fake_root = types.ModuleType("clouddrive2_client")
+        fake_root.proto = fake_proto
+        prev = {
+            k: sys.modules.get(k)
+            for k in (
+                "clouddrive2_client",
+                "clouddrive2_client.proto",
+                "clouddrive2_client.proto.clouddrive_pb2",
+            )
+        }
+        sys.modules["clouddrive2_client"] = fake_root
+        sys.modules["clouddrive2_client.proto"] = fake_proto
+        sys.modules["clouddrive2_client.proto.clouddrive_pb2"] = fake_pb2
+        try:
+            up_cfg = AutoUploadConfig(
+                enabled=True,
+                mappings=parse_mapping_rules(
+                    "/Media/Emby/电视剧|/Emby/电视剧|/459T/Cloud-Media-SynC/转存文件夹"
+                ),
+                extensions=parse_extensions("mp4,mkv"),
+            )
+            up = CloudDriveCopyUploader(
+                MonitorConfig(host="127.0.0.1", port="19798", api_token="tok"),
+                up_cfg,
+                logging.getLogger("test"),
+                client_factory=lambda _cfg: FakeClient(),
+            )
+            # 跳过真实等待时间加速单测
+            up._stop_event.wait = lambda _secs: False  # type: ignore[method-assign]
+            job = build_upload_job(
+                "/Media/Emby/电视剧/国产剧/测试剧 (2026)/Season 01/S01E32.mkv",
+                up_cfg.mappings,
+                up_cfg.extensions,
+            )
+            assert job is not None
+            up._process_job(job)
+            self.assertEqual(calls["copy"], 2)
+            self.assertEqual(up.get_status()["submitted_count"], 1)
+            self.assertEqual(up.get_status()["failed_count"], 0)
+        finally:
+            for k, v in prev.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

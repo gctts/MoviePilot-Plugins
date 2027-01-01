@@ -66,7 +66,7 @@ class CD2UploadNotify(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/gctts/MoviePilot-Plugins/main/icons/cd2uploadnotify.png"
     # 插件版本
-    plugin_version = "1.6.5"
+    plugin_version = "1.6.6"
     # 插件作者
     plugin_author = "gctts"
     # 作者主页
@@ -504,10 +504,19 @@ class CD2UploadNotify(_PluginBase):
         type_label = "增量同步+自动整理" if notify_type == "auto_organize" else "增量同步"
 
         try:
-            response = RequestUtils(timeout=30).get_res(url, params=params)
+            response = RequestUtils(timeout=30).get_res(
+                url, params=params, raise_exception=True
+            )
         except Exception as err:
-            # 避免在日志中暴露带 token 的完整 URL，仅记录异常类型
-            msg = f"请求 CMS 异常：{type(err).__name__}"
+            # 避免在日志中暴露带 token 的完整 URL，仅归类异常原因
+            err_name = type(err).__name__
+            err_low = err_name.lower()
+            if "timeout" in err_low:
+                msg = f"请求 CMS 超时（{domain}）：{err_name}"
+            elif "connection" in err_low:
+                msg = f"无法连接 CMS（容器可能未启动或端口不可达，{domain}）：{err_name}"
+            else:
+                msg = f"请求 CMS 异常（{domain}）：{err_name}"
             logger.error(f"[CD2上传监控] {msg}")
             self._append_history(payload, notify_type, False, msg, manual=manual)
             return False

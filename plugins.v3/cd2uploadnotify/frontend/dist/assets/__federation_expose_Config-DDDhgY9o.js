@@ -326,7 +326,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               alt: "洗版上传云盘",
               class: "cd2u-logo"
             }, null, 8, _hoisted_4),
-            _cache[39] || (_cache[39] = _createStaticVNode('<div class="cd2u-brand-meta" data-v-838946ab><div class="cd2u-breadcrumb" data-v-838946ab>MoviePilot › 插件</div><div class="cd2u-title-row" data-v-838946ab><span class="cd2u-title" data-v-838946ab>洗版上传云盘</span><span class="cd2u-badge" data-v-838946ab>v1.6.5</span></div></div>', 1))
+            _cache[39] || (_cache[39] = _createStaticVNode('<div class="cd2u-brand-meta" data-v-a84772c2><div class="cd2u-breadcrumb" data-v-a84772c2>MoviePilot › 插件</div><div class="cd2u-title-row" data-v-a84772c2><span class="cd2u-title" data-v-a84772c2>洗版上传云盘</span><span class="cd2u-badge" data-v-a84772c2>v1.6.6</span></div></div>', 1))
           ]),
           _createElementVNode("div", _hoisted_5, [
             _createVNode(_component_v_btn, {
@@ -1124,6 +1124,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Config = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-838946ab"]]);
+const Config = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-a84772c2"]]);
 
 export { Config as default };

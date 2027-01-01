@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import Config from './__federation_expose_Config-3a3orV4b.js';
+import Config from './__federation_expose_Config-DDDhgY9o.js';
 
 const {createApp} = await importShared('vue');
 createApp(Config).mount("#app");

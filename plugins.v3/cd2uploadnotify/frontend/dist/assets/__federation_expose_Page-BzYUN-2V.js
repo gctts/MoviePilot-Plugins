@@ -192,7 +192,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               _createElementVNode("div", { class: "cd2p-breadcrumb" }, "MoviePilot › 插件 › 运行详情"),
               _createElementVNode("div", { class: "cd2p-title-row" }, [
                 _createElementVNode("span", { class: "cd2p-title" }, "洗版上传云盘"),
-                _createElementVNode("span", { class: "cd2p-badge" }, "v1.6.5")
+                _createElementVNode("span", { class: "cd2p-badge" }, "v1.6.6")
               ])
             ], -1))
           ]),
@@ -537,6 +537,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-6f3d9a7f"]]);
+const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-3eabf7d5"]]);
 
 export { Page as default };

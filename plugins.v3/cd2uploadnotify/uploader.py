@@ -1257,6 +1257,11 @@ class CloudDriveCopyUploader:
         msg = str(error).lower()
         return "not_found" in msg or "not found" in msg
 
+    @staticmethod
+    def _is_rate_limit_error(error: Exception) -> bool:
+        msg = str(error).lower()
+        return "770004" in msg or "访问上限" in msg or "rate limit" in msg or "too many requests" in msg
+
     def _refresh_source_dir_cache(self, client: Any, source_path: str) -> None:
         """强制刷新 CD2 源目录缓存，缓解 file_watcher/inotify 失效导致的 NOT_FOUND。"""
         parent_dir = str(PurePosixPath(normalize_cloud_path(source_path)).parent)
@@ -1297,17 +1302,31 @@ class CloudDriveCopyUploader:
     def _submit_copy_with_client(self, client: Any, job: UploadJob) -> None:
         self._ensure_remote_dir(client, job.cd2_dest_base, job.rel_parent)
 
-        try:
-            res = self._invoke_copy_rpc(client, job)
-        except Exception as err:
-            if not self._is_not_found_error(err):
+        refreshed = False
+        rate_retries = 0
+        while True:
+            try:
+                res = self._invoke_copy_rpc(client, job)
+                break
+            except Exception as err:
+                if not refreshed and self._is_not_found_error(err):
+                    refreshed = True
+                    parent_dir = str(PurePosixPath(normalize_cloud_path(job.cd2_source_path)).parent)
+                    self._logger.info(
+                        f"[CD2自动上传] CD2 未找到源文件，刷新源目录缓存后自动重试一次：{parent_dir}"
+                    )
+                    self._refresh_source_dir_cache(client, job.cd2_source_path)
+                    continue
+                if rate_retries < 2 and self._is_rate_limit_error(err):
+                    rate_retries += 1
+                    wait_secs = 2.0 * rate_retries
+                    self._logger.warning(
+                        f"[CD2自动上传] 触发 115 访问上限 (770004)，{wait_secs:.0f}s 后第 {rate_retries} 次重试：{job.cd2_source_path}"
+                    )
+                    if self._stop_event.wait(wait_secs):
+                        raise
+                    continue
                 raise
-            parent_dir = str(PurePosixPath(normalize_cloud_path(job.cd2_source_path)).parent)
-            self._logger.info(
-                f"[CD2自动上传] CD2 未找到源文件，刷新源目录缓存后自动重试一次：{parent_dir}"
-            )
-            self._refresh_source_dir_cache(client, job.cd2_source_path)
-            res = self._invoke_copy_rpc(client, job)
 
         if res is not None and hasattr(res, "success") and not res.success:
             err_msg = str(getattr(res, "errorMessage", "") or "未知错误")
