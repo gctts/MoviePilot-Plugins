@@ -88,7 +88,7 @@ const formatDetail = (raw: string): string => {
     const codeMatch = s.match(/status\s*=\s*StatusCode\.([A-Z_]+)/)
     const detailMatch = s.match(/details\s*=\s*"([^"]+)"/)
     if (codeMatch?.[1] === 'NOT_FOUND') {
-      return 'CD2 未找到源文件（NOT_FOUND），文件可能已在本地被替换或删除'
+      return 'CD2 未找到源文件（NOT_FOUND），可能缓存未刷新或文件已被替换/删除'
     }
     if (codeMatch && detailMatch) {
       return `CD2 RPC 错误（${codeMatch[1]}）：${detailMatch[1]}`
@@ -151,7 +151,7 @@ onMounted(() => {
           <div class="cd2p-breadcrumb">MoviePilot › 插件 › 运行详情</div>
           <div class="cd2p-title-row">
             <span class="cd2p-title">洗版上传云盘</span>
-            <span class="cd2p-badge">v1.6.4</span>
+            <span class="cd2p-badge">v1.6.5</span>
           </div>
         </div>
       </div>

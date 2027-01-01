@@ -126,7 +126,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
         const codeMatch = s.match(/status\s*=\s*StatusCode\.([A-Z_]+)/);
         const detailMatch = s.match(/details\s*=\s*"([^"]+)"/);
         if (codeMatch?.[1] === "NOT_FOUND") {
-          return "CD2 未找到源文件（NOT_FOUND），文件可能已在本地被替换或删除";
+          return "CD2 未找到源文件（NOT_FOUND），可能缓存未刷新或文件已被替换/删除";
         }
         if (codeMatch && detailMatch) {
           return `CD2 RPC 错误（${codeMatch[1]}）：${detailMatch[1]}`;
@@ -192,7 +192,7 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
               _createElementVNode("div", { class: "cd2p-breadcrumb" }, "MoviePilot › 插件 › 运行详情"),
               _createElementVNode("div", { class: "cd2p-title-row" }, [
                 _createElementVNode("span", { class: "cd2p-title" }, "洗版上传云盘"),
-                _createElementVNode("span", { class: "cd2p-badge" }, "v1.6.4")
+                _createElementVNode("span", { class: "cd2p-badge" }, "v1.6.5")
               ])
             ], -1))
           ]),
@@ -537,6 +537,6 @@ const _sfc_main = /* @__PURE__ */ _defineComponent({
   }
 });
 
-const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-3683ffe9"]]);
+const Page = /* @__PURE__ */ _export_sfc(_sfc_main, [["__scopeId", "data-v-6f3d9a7f"]]);
 
 export { Page as default };

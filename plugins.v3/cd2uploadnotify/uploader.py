@@ -1244,9 +1244,40 @@ class CloudDriveCopyUploader:
             self._ensured_dirs[target] = now
             current = target
 
-    def _submit_copy_with_client(self, client: Any, job: UploadJob) -> None:
-        self._ensure_remote_dir(client, job.cd2_dest_base, job.rel_parent)
+    @staticmethod
+    def _is_not_found_error(error: Exception) -> bool:
+        code_fn = getattr(error, "code", None)
+        if callable(code_fn):
+            try:
+                code = code_fn()
+                if "NOT_FOUND" in str(code):
+                    return True
+            except Exception:
+                pass
+        msg = str(error).lower()
+        return "not_found" in msg or "not found" in msg
 
+    def _refresh_source_dir_cache(self, client: Any, source_path: str) -> None:
+        """强制刷新 CD2 源目录缓存，缓解 file_watcher/inotify 失效导致的 NOT_FOUND。"""
+        parent_dir = str(PurePosixPath(normalize_cloud_path(source_path)).parent)
+        if not parent_dir or parent_dir == ".":
+            return
+        stub = getattr(client, "stub", None)
+        get_sub = getattr(stub, "GetSubFiles", None)
+        if not callable(get_sub):
+            return
+        try:
+            from clouddrive2_client.proto import clouddrive_pb2
+
+            req = clouddrive_pb2.ListSubFileRequest(path=parent_dir, forceRefresh=True)
+            for _ in get_sub(req, metadata=self._authorized_metadata(client), timeout=15):
+                pass
+        except Exception as err:
+            self._logger.debug(
+                f"[CD2自动上传] 刷新源目录缓存异常 ({parent_dir}): {type(err).__name__}"
+            )
+
+    def _invoke_copy_rpc(self, client: Any, job: UploadJob) -> Any:
         policy_key = str(self._upload_config.conflict_policy or "skip").strip().lower()
         policy_enum = CONFLICT_POLICY_MAP.get(policy_key, CONFLICT_SKIP)
 
@@ -1260,9 +1291,23 @@ class CloudDriveCopyUploader:
                 destPath=job.cd2_dest_dir,
                 conflictPolicy=policy_enum,
             )
-            res = copy_rpc(req, metadata=self._authorized_metadata(client))
-        else:
-            res = client.copy_file([job.cd2_source_path], job.cd2_dest_dir)
+            return copy_rpc(req, metadata=self._authorized_metadata(client))
+        return client.copy_file([job.cd2_source_path], job.cd2_dest_dir)
+
+    def _submit_copy_with_client(self, client: Any, job: UploadJob) -> None:
+        self._ensure_remote_dir(client, job.cd2_dest_base, job.rel_parent)
+
+        try:
+            res = self._invoke_copy_rpc(client, job)
+        except Exception as err:
+            if not self._is_not_found_error(err):
+                raise
+            parent_dir = str(PurePosixPath(normalize_cloud_path(job.cd2_source_path)).parent)
+            self._logger.info(
+                f"[CD2自动上传] CD2 未找到源文件，刷新源目录缓存后自动重试一次：{parent_dir}"
+            )
+            self._refresh_source_dir_cache(client, job.cd2_source_path)
+            res = self._invoke_copy_rpc(client, job)
 
         if res is not None and hasattr(res, "success") and not res.success:
             err_msg = str(getattr(res, "errorMessage", "") or "未知错误")

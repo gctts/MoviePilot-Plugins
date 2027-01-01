@@ -1513,6 +1513,101 @@ class TestDelayedUploadForRapidUpload(unittest.TestCase):
         self.assertIn("3 个文件", logs[0])
         self.assertIn(bdmv_root, logs[0])
 
+    def test_copyfile_refreshes_source_cache_and_retries_on_not_found(self) -> None:
+        class FakeNotFoundError(Exception):
+            def code(self) -> str:
+                return "StatusCode.NOT_FOUND"
+
+        calls = {"copy": 0, "refresh": []}
+
+        class FakeStub:
+            def CreateFolder(self, req, metadata=None):
+                return SimpleNamespace(result=SimpleNamespace(success=True, errorMessage=""))
+
+            def GetSubFiles(self, req, metadata=None, timeout=15):
+                calls["refresh"].append((req.path, req.forceRefresh))
+                return iter([])
+
+            def CopyFile(self, req, metadata=None):
+                calls["copy"] += 1
+                if calls["copy"] == 1:
+                    raise FakeNotFoundError("find by path not found")
+                return SimpleNamespace(success=True, errorMessage="")
+
+        class FakeClient:
+            def __init__(self) -> None:
+                self.stub = FakeStub()
+
+            def _create_authorized_metadata(self):
+                return [("authorization", "Bearer tok")]
+
+            def create_folder(self, parent_path, folder_name):
+                return SimpleNamespace(result=SimpleNamespace(success=True, errorMessage=""))
+
+            def close(self) -> None:
+                pass
+
+        # 本地环境未安装 clouddrive2_client 时注入轻量 stub
+        fake_pb2 = types.SimpleNamespace(
+            ListSubFileRequest=lambda path, forceRefresh=False: SimpleNamespace(
+                path=path, forceRefresh=forceRefresh
+            ),
+            CopyFileRequest=lambda theFilePaths, destPath, conflictPolicy: SimpleNamespace(
+                theFilePaths=theFilePaths, destPath=destPath, conflictPolicy=conflictPolicy
+            ),
+            CreateFolderRequest=lambda parentPath, folderName: SimpleNamespace(
+                parentPath=parentPath, folderName=folderName
+            ),
+        )
+        fake_proto = types.ModuleType("clouddrive2_client.proto")
+        fake_proto.clouddrive_pb2 = fake_pb2
+        fake_root = types.ModuleType("clouddrive2_client")
+        fake_root.proto = fake_proto
+        prev_root = sys.modules.get("clouddrive2_client")
+        prev_proto = sys.modules.get("clouddrive2_client.proto")
+        prev_pb2 = sys.modules.get("clouddrive2_client.proto.clouddrive_pb2")
+        sys.modules["clouddrive2_client"] = fake_root
+        sys.modules["clouddrive2_client.proto"] = fake_proto
+        sys.modules["clouddrive2_client.proto.clouddrive_pb2"] = fake_pb2
+        try:
+            up_cfg = AutoUploadConfig(
+                enabled=True,
+                mappings=parse_mapping_rules(
+                    "/Media/Emby/电视剧|/Emby/电视剧|/459T/Cloud-Media-SynC/转存文件夹"
+                ),
+                extensions=parse_extensions("mp4,mkv"),
+            )
+            up = CloudDriveCopyUploader(
+                MonitorConfig(host="127.0.0.1", port="19798", api_token="tok"),
+                up_cfg,
+                logging.getLogger("test"),
+                client_factory=lambda _cfg: FakeClient(),
+            )
+            job = build_upload_job(
+                "/Media/Emby/电视剧/国产剧/测试剧 (2026)/Season 01/S01E11.mkv",
+                up_cfg.mappings,
+                up_cfg.extensions,
+            )
+            assert job is not None
+            up._process_job(job)
+            self.assertEqual(calls["copy"], 2)
+            self.assertEqual(
+                calls["refresh"],
+                [("/Emby/电视剧/国产剧/测试剧 (2026)/Season 01", True)],
+            )
+            self.assertEqual(up.get_status()["submitted_count"], 1)
+            self.assertEqual(up.get_status()["failed_count"], 0)
+        finally:
+            for k, v in (
+                ("clouddrive2_client", prev_root),
+                ("clouddrive2_client.proto", prev_proto),
+                ("clouddrive2_client.proto.clouddrive_pb2", prev_pb2),
+            ):
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
